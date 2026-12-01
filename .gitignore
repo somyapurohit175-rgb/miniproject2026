@@ -63,3 +63,9 @@ node_modules/
 dist/
 build/
 .cache/
+
+# Project additions
+.env
+!.env.example
+*.pdf.tmp
+.streamlit/secrets.toml

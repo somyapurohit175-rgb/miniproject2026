@@ -1,12 +1,8 @@
-# Frontend: Streamlit Dashboard + Folium Maps
+# Frontend: Streamlit + Folium + Plotly
 
-Interactive geospatial user interface for exploring and inspecting risk levels, satellite tiles, and GLORIA indicator contributions.
+Run from the **repo root**: `streamlit run frontend/app.py` (needs a backend on `API_BASE_URL`, default http://127.0.0.1:8000) or `USE_MOCK=1 streamlit run frontend/app.py`.
 
-## Running Locally
-```bash
-python -m venv .venv
-# Activate environment (Windows PowerShell: .venv\Scripts\Activate.ps1)
-pip install -r requirements.txt
-streamlit run app.py
-```
-Open in browser: http://localhost:8501
+- `app.py` page, sidebar (backend status, lake selector, live threshold sliders, Sentinel-2 refresh), tabs
+- `api_client.py` HTTP layer: env/secrets URL, `USE_MOCK`, 300 s cache, friendly errors
+- `components/` `kpi_cards.py`, `map_view.py` (Esri + CartoDB layers, bbox, heatmap, markers), `charts.py` (time series, comparison, evaluation)
+- `utils/` `mock_data.py`, `local_service.py` (API-shaped local service), `theme.py`
