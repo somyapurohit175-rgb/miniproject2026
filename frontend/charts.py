@@ -1,0 +1,322 @@
+"""Plotly visualization builders for Trends & Anomalies, Model Evaluation, and GLORIA."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+
+from frontend.styles import PALETTE
+
+PLOTLY_CONFIG: dict[str, Any] = {
+    "displaylogo": False,
+    "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"],
+    "toImageButtonOptions": {"format": "png", "filename": "aquawatch_chart", "scale": 2},
+}
+
+
+def _safe_num(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _rolling_baseline(series: pd.Series, window: int = 5) -> tuple[pd.Series, pd.Series, pd.Series]:
+    numeric = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    med = numeric.rolling(window=window, min_periods=2).median()
+    mad = (numeric - med).abs().rolling(window=window, min_periods=2).median()
+    spread = mad.fillna(0.0) * 1.4826 * 1.5
+    return med, (med - spread).clip(lower=0.0), med + spread
+
+
+def _style_chart(fig: go.Figure, *, title: str, y_title: str, height: int = 310, bottom_margin: int = 38) -> go.Figure:
+    fig.update_layout(
+        title=dict(
+            text=title,
+            font=dict(family="Plus Jakarta Sans, Inter, sans-serif", size=14.5, color=PALETTE["ink_primary"]),
+            x=0.0,
+            xanchor="left",
+        ),
+        height=height,
+        paper_bgcolor=PALETTE["bg_card"],
+        plot_bgcolor=PALETTE["bg_card"],
+        font=dict(family="Inter, Segoe UI, sans-serif", size=12, color=PALETTE["ink_primary"]),
+        hovermode="x unified",
+        hoverlabel=dict(
+            bgcolor="#FFFFFF",
+            bordercolor=PALETTE["border_card"],
+            font=dict(family="JetBrains Mono, monospace", size=11.5, color=PALETTE["ink_primary"]),
+        ),
+        margin=dict(l=54, r=18, t=56, b=bottom_margin),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1.0,
+            bgcolor="rgba(255,255,255,0.9)",
+            font=dict(size=11),
+        ),
+    )
+    fig.update_xaxes(
+        showgrid=True,
+        gridcolor="#F1F5F9",
+        linecolor=PALETTE["border_card"],
+        showspikes=True,
+        spikemode="across",
+        spikethickness=1,
+        spikecolor=PALETTE["ink_muted"],
+        spikedash="dash",
+    )
+    fig.update_yaxes(
+        title_text=y_title,
+        showgrid=True,
+        gridcolor="#F1F5F9",
+        linecolor=PALETTE["border_card"],
+        zeroline=False,
+    )
+    return fig
+
+
+def _add_empty_annotation(fig: go.Figure, message: str) -> None:
+    fig.add_annotation(
+        text=message,
+        xref="paper",
+        yref="paper",
+        x=0.5,
+        y=0.5,
+        showarrow=False,
+        font=dict(size=12.5, color=PALETTE["ink_muted"]),
+    )
+
+
+def build_trend_chart(
+    df: pd.DataFrame,
+    *,
+    col: str,
+    title: str,
+    y_title: str,
+    line_color: str,
+    band_rgba: str | None = None,
+    threshold_val: float | None = None,
+    threshold_label: str | None = None,
+    show_rangeslider: bool = False,
+) -> go.Figure:
+    """Build an interactive single-metric historical trend chart with parsed dates and anomaly markers."""
+    fig = go.Figure()
+    if df is None or df.empty or "date" not in df.columns:
+        _add_empty_annotation(fig, f"No valid {y_title} observations available")
+        return _style_chart(fig, title=title, y_title=y_title, height=340 if show_rangeslider else 310)
+
+    work = df.copy()
+    try:
+        work["_parsed_date"] = pd.to_datetime(work["date"], format="mixed", errors="coerce")
+    except (TypeError, ValueError):
+        work["_parsed_date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work[work["_parsed_date"].notna()].sort_values("_parsed_date")
+    if work.empty:
+        _add_empty_annotation(fig, f"No valid dated {y_title} observations available")
+        return _style_chart(fig, title=title, y_title=y_title, height=340 if show_rangeslider else 310)
+
+    dates = work["_parsed_date"].dt.strftime("%Y-%m-%d").tolist()
+    vals = (
+        pd.to_numeric(work[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if col in work.columns
+        else pd.Series(np.nan, index=work.index, dtype="float64")
+    )
+    is_anom = (
+        work["is_anomaly"].fillna(False).astype(bool)
+        if "is_anomaly" in work.columns
+        else pd.Series(False, index=work.index, dtype="bool")
+    )
+
+    if vals.notna().sum() == 0:
+        _add_empty_annotation(fig, f"No valid {y_title} measurements in selected window")
+        return _style_chart(fig, title=title, y_title=y_title, height=340 if show_rangeslider else 310)
+
+    if band_rgba is not None and vals.notna().sum() >= 3:
+        _, lower, upper = _rolling_baseline(vals)
+        valid = upper.notna() & lower.notna()
+        if valid.any():
+            b_dates = [d for d, ok in zip(dates, valid) if ok]
+            b_up = [float(v) for v, ok in zip(upper, valid) if ok]
+            b_lo = [float(v) for v, ok in zip(lower, valid) if ok]
+            fig.add_trace(
+                go.Scatter(
+                    x=b_dates + b_dates[::-1],
+                    y=b_up + b_lo[::-1],
+                    fill="toself",
+                    fillcolor=band_rgba,
+                    line=dict(color="rgba(0,0,0,0)"),
+                    hoverinfo="skip",
+                    name="Rolling Baseline",
+                )
+            )
+
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=[float(v) if pd.notna(v) else None for v in vals],
+            mode="lines",
+            name=y_title,
+            line=dict(color=line_color, width=2.2),
+            connectgaps=False,
+            hovertemplate="%{y:.3f}<extra>" + y_title + "</extra>",
+        )
+    )
+
+    normal_mask = vals.notna() & (~is_anom)
+    anom_mask = vals.notna() & is_anom
+
+    if normal_mask.any():
+        fig.add_trace(
+            go.Scatter(
+                x=[d for d, m in zip(dates, normal_mask) if m],
+                y=[float(v) for v, m in zip(vals, normal_mask) if m],
+                mode="markers",
+                name="Normal",
+                marker=dict(symbol="circle", size=6, color=line_color, line=dict(width=1, color="#FFFFFF")),
+                hoverinfo="skip",
+            )
+        )
+
+    if anom_mask.any():
+        fig.add_trace(
+            go.Scatter(
+                x=[d for d, m in zip(dates, anom_mask) if m],
+                y=[float(v) for v, m in zip(vals, anom_mask) if m],
+                mode="markers",
+                name="Flagged Anomaly",
+                marker=dict(symbol="diamond", size=10, color=PALETTE["risk_high"], line=dict(width=1.2, color="#FFFFFF")),
+                hovertemplate="ANOMALY: %{y:.3f}<extra>Flagged</extra>",
+            )
+        )
+
+    thresh_num = _safe_num(threshold_val)
+    if thresh_num is not None:
+        fig.add_hline(
+            y=thresh_num,
+            line_dash="dash",
+            line_width=1.4,
+            line_color=PALETTE["risk_high"],
+            annotation_text=threshold_label or f"Cutoff: {thresh_num:.1f}",
+            annotation_position="top right",
+            annotation_font=dict(family="JetBrains Mono, monospace", size=10.5, color=PALETTE["risk_high"]),
+        )
+
+    _style_chart(
+        fig,
+        title=title,
+        y_title=y_title,
+        height=345 if show_rangeslider else 310,
+        bottom_margin=46 if show_rangeslider else 38,
+    )
+    fig.update_xaxes(type="date", tickformat="%b %d, %Y")
+    if show_rangeslider:
+        fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.07, bgcolor="#F8FAFC"))
+    return fig
+
+
+def build_regression_comparison_chart(persist_rows: list[dict[str, Any]]) -> go.Figure:
+    """Bar chart comparing CNN-LSTM vs Persistence Baseline R² on held-out test set."""
+    targets = [str(r.get("Target") or "Target") for r in persist_rows]
+    cnn_r2 = [_safe_num(r.get("CNN_LSTM_R2")) for r in persist_rows]
+    per_r2 = [_safe_num(r.get("Persist_R2")) for r in persist_rows]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(name="CNN-LSTM (ONNX FP32)", x=targets, y=cnn_r2, marker_color=PALETTE["accent_primary"]),
+            go.Bar(name="Persistence Baseline", x=targets, y=per_r2, marker_color="#94A3B8"),
+        ]
+    )
+    fig.update_layout(barmode="group")
+    return _style_chart(fig, title="Held-Out Test R² Comparison (CNN-LSTM vs Persistence)", y_title="R² (higher is better)", height=320)
+
+
+def build_anomaly_benchmark_chart(mad_metrics: dict[str, Any], cnn_metrics: dict[str, Any]) -> go.Figure:
+    """Bar chart comparing Precision, Recall, F1, and ROC-AUC on benchmark."""
+    names = ["Precision", "Recall", "F1-Score", "ROC-AUC"]
+    mad_vals = [_safe_num(mad_metrics.get(k)) for k in ("Precision", "Recall", "F1", "ROC-AUC")]
+    cnn_vals = [_safe_num(cnn_metrics.get(k)) for k in ("Precision", "Recall", "F1", "ROC-AUC")]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(name="Day 2 Rolling MAD", x=names, y=mad_vals, marker_color=PALETTE["accent_teal"]),
+            go.Bar(name="CNN-LSTM Residual", x=names, y=cnn_vals, marker_color=PALETTE["series_anom"]),
+        ]
+    )
+    fig.update_layout(barmode="group")
+    fig.update_yaxes(range=[0, 1.05])
+    return _style_chart(fig, title="Semi-Synthetic Anomaly Benchmark (n=64 Plumes)", y_title="Score (0–1)", height=320)
+
+
+def build_latency_size_chart(sizes: dict[str, Any], batch1: dict[str, Any]) -> go.Figure:
+    """Compare PyTorch FP32 vs ONNX FP32 vs ONNX INT8 CPU mean latency."""
+    labels = ["PyTorch FP32", "ONNX FP32", "ONNX INT8"]
+    keys = ["pytorch_fp32", "onnx_fp32", "onnx_int8"]
+    means = [_safe_num((batch1.get(k) or {}).get("mean_ms")) for k in keys]
+    p95s = [_safe_num((batch1.get(k) or {}).get("p95_ms")) for k in keys]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(name="Mean Latency (ms)", x=labels, y=means, marker_color=PALETTE["accent_primary"]),
+            go.Bar(name="P95 Latency (ms)", x=labels, y=p95s, marker_color=PALETTE["series_tss"]),
+        ]
+    )
+    fig.update_layout(barmode="group")
+    return _style_chart(fig, title="CPU Inference Latency Comparison (Batch=1)", y_title="Milliseconds (lower is faster)", height=320)
+
+
+def build_gloria_scatter_chart(gloria_df: pd.DataFrame) -> go.Figure:
+    """Plot real QC-passed GLORIA Chl-a vs TSS relationship (log-log) when available."""
+    fig = go.Figure()
+    if gloria_df is None or gloria_df.empty or not {"Chla_effective", "TSS"}.issubset(gloria_df.columns):
+        _add_empty_annotation(fig, "GLORIA Chl-a and TSS columns unavailable")
+        return _style_chart(fig, title="GLORIA In-Situ Matchups: Chlorophyll-a vs TSS", y_title="TSS (mg/L)", height=340)
+
+    work = gloria_df.copy()
+    work["Chla_effective"] = pd.to_numeric(work["Chla_effective"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    work["TSS"] = pd.to_numeric(work["TSS"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if "Site_name" not in work.columns:
+        work["Site_name"] = "Unknown site"
+    if "Country" not in work.columns:
+        work["Country"] = ""
+
+    sub = work[["Chla_effective", "TSS", "Site_name", "Country"]].dropna(subset=["Chla_effective", "TSS"])
+    sub = sub[(sub["Chla_effective"] > 0) & (sub["TSS"] > 0)]
+    if sub.empty:
+        _add_empty_annotation(fig, "No positive finite Chl-a / TSS matchups in GLORIA")
+        return _style_chart(fig, title="GLORIA In-Situ Matchups: Chlorophyll-a vs TSS", y_title="TSS (mg/L)", height=340)
+
+    if len(sub) > 1500:
+        sub = sub.sample(n=1500, random_state=42)
+
+    hover_labels = sub["Site_name"].fillna("Unknown").astype(str) + " (" + sub["Country"].fillna("").astype(str) + ")"
+    fig.add_trace(
+        go.Scatter(
+            x=sub["Chla_effective"],
+            y=sub["TSS"],
+            mode="markers",
+            name="QC-Passed Matchups",
+            text=hover_labels,
+            marker=dict(size=6, color=PALETTE["accent_teal"], opacity=0.58),
+            hovertemplate="%{text}<br>Chl-a: %{x:.2f} µg/L<br>TSS: %{y:.2f} mg/L<extra>GLORIA</extra>",
+        )
+    )
+    _style_chart(
+        fig,
+        title=f"GLORIA In-Situ Matchups: Chlorophyll-a vs TSS (n={len(sub):,} shown)",
+        y_title="TSS (mg/L, log scale)",
+        height=340,
+    )
+    fig.update_layout(hovermode="closest")
+    fig.update_xaxes(type="log", title_text="Chl-a (µg/L, log scale)")
+    fig.update_yaxes(type="log")
+    return fig
