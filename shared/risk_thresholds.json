@@ -1,0 +1,17 @@
+{
+  "version": "1.0",
+  "description": "Default thresholds for the deterministic risk engine. Edit values here (or pass overrides at runtime); no code change needed.",
+  "references": {
+    "chla": "Carlson (1977) Trophic State Index: TSI(Chl) = 9.81*ln(Chl[ug/L]) + 30.6. TSI 50 -> 7.3 ug/L (eutrophic onset); TSI 70 -> 56 ug/L (hypereutrophic / bloom). 1 mg/m3 = 1 ug/L.",
+    "tss": "Environment (Protection) Rules 1986, Schedule VI (CPCB general discharge standard, inland surface water): suspended solids 100 mg/L -> HIGH. WATCH level is a project heuristic (50% of HIGH), configurable.",
+    "anomaly": "Robust (MAD-based) z-score threshold 2.0 used in the project anomaly detector; HIGH = 2x watch.",
+    "spectral": "Max robust z of NDCI / NDTI versus the lake's own history; same 2.0 / 4.0 convention as anomaly."
+  },
+  "metrics": {
+    "chla": {"watch": 7.3, "high": 56.0, "unit": "mg/m3", "weight": 35},
+    "tss": {"watch": 50.0, "high": 100.0, "unit": "mg/L", "weight": 30},
+    "anomaly": {"watch": 2.0, "high": 4.0, "unit": "z-score", "weight": 25},
+    "spectral": {"watch": 2.0, "high": 4.0, "unit": "z-score", "weight": 10}
+  },
+  "level_cutoffs": {"medium": 30.0, "high": 60.0}
+}

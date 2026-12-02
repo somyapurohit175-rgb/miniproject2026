@@ -1,0 +1,44 @@
+{
+  "status": "ok",
+  "source": "notebook_outputs",
+  "note": "Numbers transcribed from executed outputs of ml/03_baseline_models.ipynb, ml/03b_anomaly_hotspots.ipynb and ml/04_cnn_lstm_colab.ipynb. Replace by dropping Somya's models/metrics_comparison.json into models/ (the dashboard prefers it automatically).",
+  "scientific_note": "Baselines were tested on GLORIA lab matchups (n=908 Chla, n=904 TSS); CNN-LSTM on 32 held-out Sentinel-2 sequences against Sentinel-2 indices and Day-2 RF proxy targets. The test sets are NOT equivalent, so R2/MAE/RMSE are not directly comparable across these rows.",
+  "regression": [
+    {"target": "Chla", "unit": "mg/m3", "model": "Ridge", "test_set": "GLORIA n=908", "r2": -23216730000000.0, "mae": 7929014.40, "rmse": 238925000.0, "r2_log": 0.5837, "note": "extrapolation blow-up in original units (see notebook 03)"},
+    {"target": "Chla", "unit": "mg/m3", "model": "RandomForest", "test_set": "GLORIA n=908", "r2": 0.3966, "mae": 6.34, "rmse": 38.52, "r2_log": 0.8754, "selected": true},
+    {"target": "Chla", "unit": "mg/m3", "model": "HistGradientBoosting", "test_set": "GLORIA n=908", "r2": 0.3656, "mae": 6.40, "rmse": 39.49, "r2_log": 0.8603},
+    {"target": "Chla", "unit": "mg/m3 (RF proxy)", "model": "CNN-LSTM", "test_set": "Sentinel-2 n=32", "r2": 0.3146, "mae": 71.9151, "rmse": 107.4930, "r2_log": 0.3596},
+    {"target": "TSS", "unit": "mg/L", "model": "Ridge", "test_set": "GLORIA n=904", "r2": 0.1749, "mae": 17.93, "rmse": 84.72, "r2_log": 0.4571},
+    {"target": "TSS", "unit": "mg/L", "model": "RandomForest", "test_set": "GLORIA n=904", "r2": 0.5625, "mae": 13.50, "rmse": 61.69, "r2_log": 0.4981, "selected": true},
+    {"target": "TSS", "unit": "mg/L", "model": "HistGradientBoosting", "test_set": "GLORIA n=904", "r2": 0.5107, "mae": 12.99, "rmse": 65.25, "r2_log": 0.4948},
+    {"target": "TSS", "unit": "mg/L (RF proxy)", "model": "CNN-LSTM", "test_set": "Sentinel-2 n=32", "r2": -0.0692, "mae": 50.2683, "rmse": 149.5109, "r2_log": -0.0460},
+    {"target": "NDWI", "unit": "unitless", "model": "CNN-LSTM", "test_set": "Sentinel-2 n=32", "r2": 0.0926, "mae": 0.1187, "rmse": 0.1681, "r2_log": null},
+    {"target": "NDCI", "unit": "unitless", "model": "CNN-LSTM", "test_set": "Sentinel-2 n=32", "r2": -0.1182, "mae": 0.0714, "rmse": 0.1029, "r2_log": null},
+    {"target": "NDTI", "unit": "unitless", "model": "CNN-LSTM", "test_set": "Sentinel-2 n=32", "r2": 0.1312, "mae": 0.0616, "rmse": 0.0806, "r2_log": null}
+  ],
+  "persistence_baseline_same_32_test": [
+    {"target": "NDWI", "r2": -0.6723, "mae": 0.1767, "rmse": 0.2282},
+    {"target": "NDCI", "r2": -0.8009, "mae": 0.0906, "rmse": 0.1306},
+    {"target": "NDTI", "r2": -0.5064, "mae": 0.0759, "rmse": 0.1062},
+    {"target": "Chla", "r2": 0.2804, "mae": 77.6143, "rmse": 110.1418},
+    {"target": "TSS", "r2": -1.1144, "mae": 82.4997, "rmse": 210.2545}
+  ],
+  "anomaly": [
+    {"detector": "Rolling MAD Z-Score (Day 2)", "precision": 0.6444, "recall": 0.9062, "f1": 0.7532, "roc_auc": 0.7964, "tp": 29, "fp": 16, "tn": 16, "fn": 3},
+    {"detector": "CNN-LSTM residual detector", "precision": 0.5000, "recall": 0.1562, "f1": 0.2381, "roc_auc": 0.4868, "tp": 5, "fp": 5, "tn": 27, "fn": 27}
+  ],
+  "anomaly_note": "Semi-synthetic benchmark n=64 (32 normal + 32 injected plumes); real Sentinel-2 scenes have no verified pollution labels.",
+  "optimization": [
+    {"batch": "batch_1", "model": "PyTorch FP32", "size_mb": 0.1068, "mean_ms": 3.647, "median_ms": 3.318, "p95_ms": 6.310, "max_diff": 0.0},
+    {"batch": "batch_1", "model": "ONNX FP32", "size_mb": 0.1312, "mean_ms": 1.664, "median_ms": 0.911, "p95_ms": 3.707, "max_diff": 3.576e-07},
+    {"batch": "batch_1", "model": "ONNX INT8", "size_mb": 0.0340, "mean_ms": 5.444, "median_ms": 5.116, "p95_ms": 7.596, "max_diff": 0.08633},
+    {"batch": "batch_32", "model": "PyTorch FP32", "size_mb": 0.1068, "mean_ms": 61.629, "median_ms": 61.307, "p95_ms": 86.029, "max_diff": 0.0},
+    {"batch": "batch_32", "model": "ONNX FP32", "size_mb": 0.1312, "mean_ms": 21.790, "median_ms": 18.791, "p95_ms": 35.497, "max_diff": 3.576e-07},
+    {"batch": "batch_32", "model": "ONNX INT8", "size_mb": 0.0340, "mean_ms": 313.788, "median_ms": 302.156, "p95_ms": 551.501, "max_diff": 0.08633}
+  ],
+  "limitations": [
+    "INT8 is ~4x smaller than FP32 but slower on this CPU benchmark; ONNX FP32 is the fastest option here.",
+    "Chla/TSS are zero-shot GLORIA-trained proxies applied to Sentinel-2, uncalibrated for Indian lakes (GLORIA has no Indian stations).",
+    "No verified pollution-event labels exist; anomaly metrics use a semi-synthetic benchmark."
+  ]
+}
