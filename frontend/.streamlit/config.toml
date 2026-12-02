@@ -1,0 +1,50 @@
+[theme]
+base = "light"
+primaryColor = "#0E7490"
+backgroundColor = "#F1F5F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#CBD5E1"
+font = "sans serif"
+baseRadius = "8px"
+buttonRadius = "8px"
+
+[theme.light]
+primaryColor = "#0E7490"
+backgroundColor = "#F1F5F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#CBD5E1"
+linkColor = "#0284C7"
+
+[theme.dark]
+primaryColor = "#0EA5E9"
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#111827"
+textColor = "#F1F5F9"
+borderColor = "#334155"
+linkColor = "#38BDF8"
+
+[theme.light.sidebar]
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#1E293B"
+codeBackgroundColor = "#1E293B"
+codeTextColor = "#F8FAFC"
+textColor = "#F8FAFC"
+borderColor = "#334155"
+primaryColor = "#0EA5E9"
+linkColor = "#38BDF8"
+
+[theme.dark.sidebar]
+backgroundColor = "#090E1A"
+secondaryBackgroundColor = "#162033"
+codeBackgroundColor = "#162033"
+codeTextColor = "#F8FAFC"
+textColor = "#F8FAFC"
+borderColor = "#1E293B"
+primaryColor = "#38BDF8"
+linkColor = "#7DD3FC"
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = false
