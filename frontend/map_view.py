@@ -60,6 +60,37 @@ def _severity_style(severity: float) -> tuple[str, str, str]:
     return "LOW", "L", PALETTE["risk_low"]
 
 
+def _extract_boundary_bounds(boundary: dict[str, Any] | None) -> tuple[list[float], list[float]] | None:
+    """Compute `([min_lat, min_lon], [max_lat, max_lon])` from a GeoJSON boundary dict."""
+    if not isinstance(boundary, dict):
+        return None
+    lats: list[float] = []
+    lons: list[float] = []
+
+    def _walk(coords: Any) -> None:
+        if isinstance(coords, (list, tuple)):
+            if len(coords) >= 2 and isinstance(coords[0], (int, float)) and isinstance(coords[1], (int, float)):
+                lon_f, lat_f = _finite_float(coords[0]), _finite_float(coords[1])
+                if lon_f is not None and lat_f is not None:
+                    lons.append(lon_f)
+                    lats.append(lat_f)
+            else:
+                for item in coords:
+                    _walk(item)
+
+    if boundary.get("type") == "FeatureCollection":
+        for feat in boundary.get("features") or []:
+            _walk((feat.get("geometry") or {}).get("coordinates"))
+    elif boundary.get("type") == "Feature":
+        _walk((boundary.get("geometry") or {}).get("coordinates"))
+    else:
+        _walk(boundary.get("coordinates"))
+
+    if not lats or not lons:
+        return None
+    return [min(lats), min(lons)], [max(lats), max(lons)]
+
+
 def _rgba_data_url_from_patch(patch_layer: dict[str, Any], layer_key: str) -> str:
     """Convert a real 64x64 float32 water-masked spectral grid into a base64 PNG data URL."""
     grid = np.asarray(patch_layer["grid"], dtype=np.float32)
@@ -143,6 +174,7 @@ def build_water_body_map(
     latest_row: dict[str, Any] | None,
     overlay: str,
     patch_layer: dict[str, Any] | None,
+    selected_hotspot_id: str | None = None,
 ) -> tuple[folium.Map | None, str | None]:
     """Build interactive Folium map and return `(map_obj, spectral_layer_notice)`."""
     center = _valid_coords(water_body.get("center_lat"), water_body.get("center_lon"))
@@ -227,7 +259,11 @@ def build_water_body_map(
         max_zoom=19,
     ).add_to(fmap)
 
-    if has_bbox:
+    # Re-centre and re-zoom to lake bounds (prefer verified boundary bounds, fallback to bbox)
+    geo_bounds = _extract_boundary_bounds(boundary)
+    if geo_bounds is not None:
+        fmap.fit_bounds(geo_bounds, padding=(22, 22))
+    elif has_bbox:
         sw = [float(bbox[1]), float(bbox[0])]
         ne = [float(bbox[3]), float(bbox[2])]
         fmap.fit_bounds([sw, ne], padding=(18, 18))
@@ -295,11 +331,26 @@ def build_water_body_map(
         if coords is None:
             continue
         lat_f, lon_f = coords
+        hid = str(hs.get("hotspot_id") or "")
+        is_selected = bool(selected_hotspot_id and hid == selected_hotspot_id)
         sev = _finite_float(hs.get("severity_score")) or 0.0
         tier, code, hex_color = _severity_style(sev)
         radius = 6.0 + max(0.0, min(1.0, sev)) * 10.0
         popup_html = _build_popup_html(hs, latest_row=latest_row)
-        if tier == "HIGH":
+
+        if is_selected:
+            folium.CircleMarker(
+                location=[lat_f, lon_f],
+                radius=radius + 9.0,
+                color="#0284C7",
+                weight=3.0,
+                opacity=0.95,
+                fill=True,
+                fill_color="#38BDF8",
+                fill_opacity=0.22,
+                interactive=False,
+            ).add_to(fmap)
+        elif tier == "HIGH":
             folium.CircleMarker(
                 location=[lat_f, lon_f],
                 radius=radius + 5.0,
@@ -309,21 +360,22 @@ def build_water_body_map(
                 fill=False,
                 interactive=False,
             ).add_to(fmap)
+
         folium.CircleMarker(
             location=[lat_f, lon_f],
-            radius=radius,
-            color="#FFFFFF",
-            weight=2.0,
-            opacity=0.95,
+            radius=radius + (2.0 if is_selected else 0.0),
+            color="#0F172A" if is_selected else "#FFFFFF",
+            weight=2.8 if is_selected else 2.0,
+            opacity=0.98,
             fill=True,
             fill_color=hex_color,
-            fill_opacity=0.88,
+            fill_opacity=0.92,
             tooltip=folium.Tooltip(
-                f"[{code} · {tier}] {hs.get('hotspot_id', 'hotspot')} · sev {sev:.2f}",
+                f"[{code} · {tier}] {hid or 'hotspot'} · sev {sev:.2f}",
                 sticky=True,
                 direction="auto",
             ),
-            popup=folium.Popup(popup_html, max_width=295, min_width=225),
+            popup=folium.Popup(popup_html, max_width=295, min_width=225, show=is_selected),
         ).add_to(fmap)
 
     folium.LayerControl(position="topright", collapsed=True).add_to(fmap)

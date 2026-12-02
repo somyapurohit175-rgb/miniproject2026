@@ -16,7 +16,7 @@ from backend.main import create_app
 from backend.risk_engine import classify_lake_risk
 from backend.services import sentinel_fetch
 from backend.services.data_loader import DataLoader
-from frontend import charts, data_loader, exports, map_view, risk_logic
+from frontend import api_client, charts, data_loader, exports, map_view, risk_logic
 from frontend.styles import MANDATORY_DISCLAIMER
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -311,67 +311,81 @@ def test_apptest_connected_backend_all_sites_layers_and_error_state(
         at = AppTest.from_file(str(APP_PATH), default_timeout=25).run()
         assert not at.exception
         assert not at.error
-        assert at.session_state["committed_site_id"] == "bellandur"
+        assert at.session_state["sb_site_dropdown"] == "bellandur"
         initial_html = "\n".join(m.value for m in at.markdown)
         assert "Bellandur Lake" in initial_html
         assert MANDATORY_DISCLAIMER in initial_html
 
-        # Changing sidebar dropdown inside st.form does NOT immediately switch active analysis
-        at.selectbox(key="sb_site_dropdown").select("yamuna_okhla")
-        assert at.session_state["committed_site_id"] == "bellandur"
-
-        # Clicking Run Analysis commits the batched sidebar configuration (without clipping 2026-11-24)
-        at.form_submit_button[0].click().run()
+        # Changing sidebar dropdown immediately switches active lake, re-centers map, and updates header/KPIs
+        at.selectbox(key="sb_site_dropdown").select("yamuna_okhla").run()
         assert not at.exception
         assert not at.error
-        assert at.session_state["committed_site_id"] == "yamuna_okhla"
+        assert at.session_state["last_lake_id"] == "yamuna_okhla"
         header_html = "\n".join(m.value for m in at.markdown)
         assert "Yamuna River (Okhla Stretch)" in header_html
         assert "2026-11-24" in header_html
 
-        # Switch to remaining two sites (hussain_sagar, sukhna) via Run Analysis
+        # Switch to remaining two sites (hussain_sagar, sukhna)
         for sid, expected_name, expected_dt in (
             ("hussain_sagar", "Hussain Sagar", "2026-11-18"),
             ("sukhna", "Sukhna Lake", "2026-11-24"),
         ):
-            at.selectbox(key="sb_site_dropdown").select(sid)
-            at.form_submit_button[0].click().run()
+            at.selectbox(key="sb_site_dropdown").select(sid).run()
             assert not at.exception
             assert not at.error
-            assert at.session_state["committed_site_id"] == sid
+            assert at.session_state["last_lake_id"] == sid
             md = "\n".join(m.value for m in at.markdown)
             assert expected_name in md
             assert expected_dt in md
 
-        # Switch map layer outside form without resetting committed site
+        # Switch map layer without resetting committed site
         at.radio(key="map_overlay").set_value("NDWI Water Mask").run()
         assert not at.exception
-        assert at.session_state["committed_site_id"] == "sukhna"
+        assert at.session_state["last_lake_id"] == "sukhna"
 
-        # Switch to Baseline model and click Run Analysis
-        at.selectbox(key="sb_model_select").select("Baseline (RF + MAD Z-Score)")
-        at.form_submit_button[0].click().run()
+        # Switch to Baseline model immediately
+        at.selectbox(key="sb_model_select").select("Baseline (RF + MAD Z-Score)").run()
         assert not at.exception
-        assert at.session_state["committed_model"] == "Baseline (RF + MAD Z-Score)"
+        assert at.session_state["sb_model_select"] == "Baseline (RF + MAD Z-Score)"
 
-        # Empty date range validation retains previous valid analysis and warns
-        at.date_input(key="sb_start_date").set_value(date(2024, 7, 1))
-        at.date_input(key="sb_end_date").set_value(date(2024, 7, 2))
-        at.form_submit_button[0].click().run()
+        # Partial 1-date range selection must not crash and shows helpful hint
+        at.date_input(key="date_range").set_value((date(2026, 1, 1),)).run()
         assert not at.exception
-        assert at.session_state["committed_site_id"] == "sukhna"
-        assert any("No observations" in w.value for w in at.warning)
+        assert any("Select an end date" in info.value for info in at.info)
+
+        # Quick preset "Last 30 days" filters active window cleanly
+        at.button(key="preset_last_30_days").click().run()
+        assert not at.exception
+        assert at.session_state["date_preset"] == "Last 30 days"
+
+        # Empty date range shows friendly empty state instead of stale view
+        at.date_input(key="date_range").set_value((date(2024, 7, 1), date(2024, 7, 2))).run()
+        assert not at.exception
+        assert "No data for this lake and date range" in "\n".join(m.value for m in at.markdown)
+
+        # Reset filters restores full range and defaults
+        at.button(key="btn_reset_filters").click().run()
+        assert not at.exception
+        assert at.session_state["date_preset"] == "Full range"
+        assert at.session_state["sb_risk_filter"] == "All"
+
+        # Navigate across all 4 sections stably via segmented_control
+        for nav_key in ("trends", "report", "eval", "overview"):
+            at.segmented_control(key="main_nav").set_value(nav_key).run()
+            assert not at.exception
+            assert not at.error
+            assert at.session_state["main_nav"] == nav_key
 
         # Fuzzy search "hussauin" suggests Hussain Sagar without silently switching
         at.text_input(key="sb_site_search").set_value("hussauin").run()
         assert not at.exception
-        assert at.session_state["committed_site_id"] == "sukhna"
+        assert at.session_state["last_lake_id"] == "sukhna"
         assert any(b.key == "suggest_hussain_sagar" for b in at.button)
 
         # Unmatched search keeps current site and warns
         at.text_input(key="sb_site_search").set_value("unknown_lake_zzz").run()
         assert not at.exception
-        assert at.session_state["committed_site_id"] == "sukhna"
+        assert at.session_state["last_lake_id"] == "sukhna"
         assert any("No matching water body found" in w.value for w in at.warning)
 
     # Test unreachable backend error state (no silent fallback to mock/local data)
@@ -385,3 +399,117 @@ def test_apptest_connected_backend_all_sites_layers_and_error_state(
     assert not at_err.exception
     assert len(at_err.error) >= 1
     assert "Backend Connection Failed" in at_err.error[0].value
+
+
+def test_api_client_cold_start_timeout_retries_and_error_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api_client.time, "sleep", lambda _s: None)
+    api_client.fetch_water_bodies.clear()
+
+    # 1. Transient ReadTimeout / ConnectTimeout retries up to 2 times and succeeds on 3rd attempt
+    attempts: list[tuple[str, str, httpx.Timeout]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    def _flaky_health(method: str, url: str, **kwargs):
+        attempts.append((method, url, kwargs["timeout"]))
+        if len(attempts) == 1:
+            raise httpx.ConnectTimeout("Simulated connect timeout")
+        if len(attempts) == 2:
+            raise httpx.ReadTimeout("Simulated read timeout")
+        return _FakeResp({"status": "ok"})
+
+    monkeypatch.setattr(httpx, "request", _flaky_health)
+    res = api_client.fetch_health("https://aquawatch-api-7pw1.onrender.com")
+    assert res == {"status": "ok"}
+    assert len(attempts) == 3
+    assert all(u == "https://aquawatch-api-7pw1.onrender.com/api/health" for _, u, _ in attempts)
+    assert attempts[0][2].read == 60.0
+
+    # 2. fetch_water_bodies uses 60s read timeout and retries transient ReadTimeout
+    wb_attempts = 0
+
+    def _flaky_wb(method: str, url: str, **kwargs):
+        nonlocal wb_attempts
+        wb_attempts += 1
+        assert kwargs["timeout"].read == 60.0
+        if wb_attempts == 1:
+            raise httpx.ReadTimeout("Cold start waking up")
+        return _FakeResp({"water_bodies": [], "disclaimer": "ok"})
+
+    monkeypatch.setattr(httpx, "request", _flaky_wb)
+    reg, disc = api_client.fetch_water_bodies("https://aquawatch-api-7pw1.onrender.com")
+    assert reg == {}
+    assert disc == "ok"
+    assert wb_attempts == 2
+
+    # 3. Exhausting 2 retries on remote URL gives cloud wake-up guidance
+    remote_calls = 0
+
+    def _always_timeout(method: str, url: str, **kwargs):
+        nonlocal remote_calls
+        remote_calls += 1
+        raise httpx.ReadTimeout("Still waking")
+
+    monkeypatch.setattr(httpx, "request", _always_timeout)
+    with pytest.raises(api_client.BackendAPIError) as exc_remote:
+        api_client.fetch_health("https://aquawatch-api-7pw1.onrender.com")
+    assert remote_calls == 3  # initial + 2 retries
+    assert "waking up from inactivity" in exc_remote.value.detail
+    assert "uvicorn backend.main:app" not in exc_remote.value.detail
+
+    # 4. Local URL timeout preserves local uvicorn startup guidance
+    local_calls = 0
+
+    def _local_timeout(method: str, url: str, **kwargs):
+        nonlocal local_calls
+        local_calls += 1
+        raise httpx.ConnectTimeout("Local connect timeout")
+
+    monkeypatch.setattr(httpx, "request", _local_timeout)
+    with pytest.raises(api_client.BackendAPIError) as exc_local:
+        api_client.fetch_health("http://127.0.0.1:8000")
+    assert local_calls == 3
+    assert "uvicorn backend.main:app" in exc_local.value.detail
+
+    # 5. Unrelated errors (HTTP 500 or ConnectError) are NOT retried
+    err_calls = 0
+
+    class _Err500:
+        status_code = 500
+        text = "Internal Error"
+
+        def json(self) -> dict:
+            return {"detail": "Model missing"}
+
+    def _http_500(method: str, url: str, **kwargs):
+        nonlocal err_calls
+        err_calls += 1
+        return _Err500()
+
+    monkeypatch.setattr(httpx, "request", _http_500)
+    with pytest.raises(api_client.BackendAPIError) as exc_500:
+        api_client.fetch_health("https://aquawatch-api-7pw1.onrender.com")
+    assert err_calls == 1
+    assert exc_500.value.status_code == 500
+
+    conn_err_calls = 0
+
+    def _connect_err(method: str, url: str, **kwargs):
+        nonlocal conn_err_calls
+        conn_err_calls += 1
+        raise httpx.ConnectError("DNS/network failure")
+
+    monkeypatch.setattr(httpx, "request", _connect_err)
+    with pytest.raises(api_client.BackendAPIError):
+        api_client.fetch_health("https://aquawatch-api-7pw1.onrender.com")
+    assert conn_err_calls == 1
+    api_client.fetch_water_bodies.clear()

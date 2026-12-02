@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -13,6 +15,9 @@ import streamlit as st
 from frontend.risk_logic import SUMMARY_SOURCE_LABELS, ValidatedIncidentReport
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
+DEFAULT_COLD_START_TIMEOUT = 60.0
+DEFAULT_MAX_TIMEOUT_RETRIES = 2
+_LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "testserver"})
 
 
 class BackendAPIError(RuntimeError):
@@ -29,6 +34,38 @@ def get_api_base_url() -> str:
     return (raw or DEFAULT_API_URL).rstrip("/")
 
 
+def is_local_backend_url(base_url: str) -> bool:
+    """Return True if `base_url` points to a local or test host."""
+    try:
+        host = (urlparse(base_url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_HOSTNAMES
+
+
+def _format_connection_error(base_url: str, exc: Exception) -> str:
+    """Build actionable error guidance tailored to remote cloud vs local backends."""
+    if is_local_backend_url(base_url):
+        return (
+            f"Unable to reach FastAPI backend at {base_url} ({exc}). "
+            "Start the backend with: uvicorn backend.main:app --host 127.0.0.1 --port 8000"
+        )
+    return (
+        f"Unable to reach cloud backend at {base_url} ({exc}). "
+        "The cloud server may be waking up from inactivity (which can take 30-60 seconds). "
+        "Please wait a moment and click Retry Connection."
+    )
+
+
+def _build_httpx_timeout(timeout: float | httpx.Timeout) -> httpx.Timeout:
+    """Allow full read duration for cold starts while keeping connect timeout bounded."""
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    read_secs = max(1.0, float(timeout))
+    connect_secs = min(15.0, read_secs)
+    return httpx.Timeout(connect=connect_secs, read=read_secs, write=15.0, pool=connect_secs)
+
+
 def _request_json(
     method: str,
     path: str,
@@ -36,7 +73,8 @@ def _request_json(
     base_url: str,
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
-    timeout: float = 20.0,
+    timeout: float | httpx.Timeout = DEFAULT_COLD_START_TIMEOUT,
+    max_retries: int = DEFAULT_MAX_TIMEOUT_RETRIES,
 ) -> dict[str, Any]:
     url = f"{base_url.rstrip('/')}{path}"
     clean_params = (
@@ -44,19 +82,35 @@ def _request_json(
         if params is not None
         else None
     )
-    try:
-        resp = httpx.request(
-            method,
-            url,
-            params=clean_params,
-            json=json_body,
-            timeout=timeout,
-        )
-    except httpx.HTTPError as exc:
+    eff_timeout = _build_httpx_timeout(timeout)
+    retries_allowed = max(0, int(max_retries))
+
+    resp: httpx.Response | None = None
+    last_timeout_exc: Exception | None = None
+    for attempt in range(retries_allowed + 1):
+        try:
+            resp = httpx.request(
+                method,
+                url,
+                params=clean_params,
+                json=json_body,
+                timeout=eff_timeout,
+            )
+            last_timeout_exc = None
+            break
+        except (httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
+            last_timeout_exc = exc
+            if attempt < retries_allowed:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise BackendAPIError(_format_connection_error(base_url, exc)) from exc
+        except httpx.HTTPError as exc:
+            raise BackendAPIError(_format_connection_error(base_url, exc)) from exc
+
+    if resp is None:
         raise BackendAPIError(
-            f"Unable to reach FastAPI backend at {base_url} ({exc}). "
-            "Start the backend with: uvicorn backend.main:app --host 127.0.0.1 --port 8000"
-        ) from exc
+            _format_connection_error(base_url, last_timeout_exc or RuntimeError("No response"))
+        )
 
     if resp.status_code >= 400:
         detail = f"HTTP {resp.status_code} from {path}"
@@ -78,13 +132,28 @@ def _request_json(
     return data
 
 
-def fetch_health(base_url: str, timeout: float = 5.0) -> dict[str, Any]:
-    return _request_json("GET", "/api/health", base_url=base_url, timeout=timeout)
+def fetch_health(base_url: str, timeout: float = DEFAULT_COLD_START_TIMEOUT) -> dict[str, Any]:
+    return _request_json(
+        "GET",
+        "/api/health",
+        base_url=base_url,
+        timeout=timeout,
+        max_retries=DEFAULT_MAX_TIMEOUT_RETRIES,
+    )
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_water_bodies(base_url: str) -> tuple[dict[str, dict[str, Any]], str]:
-    payload = _request_json("GET", "/api/water-bodies", base_url=base_url)
+def fetch_water_bodies(
+    base_url: str,
+    timeout: float = DEFAULT_COLD_START_TIMEOUT,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    payload = _request_json(
+        "GET",
+        "/api/water-bodies",
+        base_url=base_url,
+        timeout=timeout,
+        max_retries=DEFAULT_MAX_TIMEOUT_RETRIES,
+    )
     registry: dict[str, dict[str, Any]] = {}
     for item in payload.get("water_bodies") or []:
         lid = str(item["lake_id"])
@@ -120,7 +189,7 @@ def fetch_observations(
             "chla_thresh": chla_thresh,
             "tss_thresh": tss_thresh,
         },
-        timeout=30.0,
+        timeout=DEFAULT_COLD_START_TIMEOUT,
     )
 
 
@@ -187,7 +256,7 @@ def post_report(
             "chla_bloom": chla_bloom,
             "tss_high": tss_high,
         },
-        timeout=25.0,
+        timeout=30.0,
     )
     ra = raw["risk_assessment"]
     inc = raw["incident_summary"]
@@ -254,7 +323,7 @@ def post_refresh_availability(base_url: str, lake_id: str) -> dict[str, Any]:
         "POST",
         f"/api/water-bodies/{lake_id}/refresh",
         base_url=base_url,
-        timeout=20.0,
+        timeout=25.0,
     )
 
 
