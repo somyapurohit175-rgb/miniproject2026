@@ -13,12 +13,17 @@ import math
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SCIENTIFIC_DISCLAIMER = (
     "All values are satellite-derived screening estimates, not laboratory-confirmed measurements."
+)
+RIVER_PIPELINE_LIMITATION = (
+    "River-stretch geometry note: narrow channels experience mixed shoreline/bank pixels at 10-20 m Sentinel-2 resolution, "
+    "and downstream flow advection means consecutive multi-day passes do not sample the exact same water parcel."
 )
 
 
@@ -31,6 +36,9 @@ class WaterBodyMeta:
     center_lon: float
     bbox: list[float]
     geometry_type: str
+    site_type: str = "lake"
+    role: str = ""
+    pipeline_limitation: str | None = None
 
 
 WATER_BODY_REGISTRY: dict[str, WaterBodyMeta] = {
@@ -42,6 +50,8 @@ WATER_BODY_REGISTRY: dict[str, WaterBodyMeta] = {
         center_lon=77.6628,
         bbox=[77.645, 12.920, 77.685, 12.946],
         geometry_type="MultiPolygon",
+        site_type="lake",
+        role="High pollution / foam & turbidity spikes",
     ),
     "hussain_sagar": WaterBodyMeta(
         lake_id="hussain_sagar",
@@ -51,6 +61,8 @@ WATER_BODY_REGISTRY: dict[str, WaterBodyMeta] = {
         center_lon=78.4733,
         bbox=[78.455, 17.408, 78.492, 17.442],
         geometry_type="Polygon",
+        site_type="lake",
+        role="Urban eutrophication / seasonal Chl-a",
     ),
     "yamuna_okhla": WaterBodyMeta(
         lake_id="yamuna_okhla",
@@ -60,6 +72,9 @@ WATER_BODY_REGISTRY: dict[str, WaterBodyMeta] = {
         center_lon=77.3076,
         bbox=[77.292, 28.545, 77.322, 28.575],
         geometry_type="Polygon",
+        site_type="river",
+        role="Industrial / sewage discharge anomalies",
+        pipeline_limitation=RIVER_PIPELINE_LIMITATION,
     ),
     "sukhna": WaterBodyMeta(
         lake_id="sukhna",
@@ -69,6 +84,8 @@ WATER_BODY_REGISTRY: dict[str, WaterBodyMeta] = {
         center_lon=76.8188,
         bbox=[76.803, 30.733, 76.835, 30.752],
         geometry_type="Polygon",
+        site_type="lake",
+        role="Cleaner baseline / control reference",
     ),
 }
 
@@ -144,18 +161,28 @@ class DataLoader:
         self.hotspots: dict[str, dict[str, list[dict[str, Any]]]] | None = None
         self.boundaries: dict[str, dict[str, Any]] = {}
         self.metrics_comparison: dict[str, Any] | None = None
+        self.baseline_metrics: dict[str, Any] | None = None
+        self.cnn_lstm_metrics: dict[str, Any] | None = None
+        self.onnx_benchmark: dict[str, Any] | None = None
+        self.patches: dict[str, dict[str, Any]] = {}
+        self.gloria_df: pd.DataFrame | None = None
 
         self.load_errors: dict[str, str] = {}
         self.summary_cache: dict[tuple[str, str, str], Any] = {}
+        self.onnx_int8_cache: dict[str, dict[str, dict[str, Any]]] = {}
 
     def load_all(self) -> None:
-        """Load all required CSV, JSON, and GeoJSON artifacts into memory."""
+        """Load all required CSV, JSON, NPZ, and GeoJSON artifacts into memory."""
         self.load_errors.clear()
+        self.onnx_int8_cache.clear()
         self._load_anomalies_csv()
         self._load_predictions_csv()
         self._load_hotspots_json()
         self._load_boundaries()
         self._load_metrics_json()
+        self._load_optional_evaluation_jsons()
+        self._load_patches()
+        self._load_gloria_csv()
 
     def _load_anomalies_csv(self) -> None:
         path = self.processed_dir / "sentinel_anomalies.csv"
@@ -255,6 +282,62 @@ class DataLoader:
             self.metrics_comparison = None
             self.load_errors["metrics_comparison"] = str(exc)
 
+    def _load_optional_evaluation_jsons(self) -> None:
+        for attr, filename in (
+            ("baseline_metrics", "baseline_metrics.json"),
+            ("cnn_lstm_metrics", "cnn_lstm_metrics.json"),
+            ("onnx_benchmark", "onnx_benchmark_results.json"),
+        ):
+            path = self.models_dir / filename
+            if not path.is_file():
+                setattr(self, attr, None)
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                setattr(self, attr, data if isinstance(data, dict) else None)
+            except Exception:
+                setattr(self, attr, None)
+
+    def _load_patches(self) -> None:
+        self.patches = {}
+        pdir = self.processed_dir / "sentinel_patches"
+        for lake_id in OFFICIAL_LAKE_IDS:
+            path = pdir / f"{lake_id}.npz"
+            if not path.is_file():
+                continue
+            try:
+                with np.load(path, allow_pickle=False) as archive:
+                    self.patches[lake_id] = {
+                        "patches": archive["patches"].astype(np.float32),
+                        "dates": [str(d)[:10] for d in archive["dates"]],
+                        "channel_names": [str(c) for c in archive["channel_names"]],
+                        "bounds": [float(b) for b in archive["bounds"]],
+                    }
+            except Exception as exc:
+                self.load_errors[f"patch_{lake_id}"] = str(exc)
+
+    def _load_gloria_csv(self) -> None:
+        path = self.processed_dir / "gloria_cleaned.csv"
+        if not path.is_file():
+            self.gloria_df = None
+            return
+        try:
+            df = pd.read_csv(path, low_memory=False)
+            for col in ("Chla", "TSS", "Turbidity", "NDCI", "NDTI", "NDWI_B8A", "NDWI_B8"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            if "Chla_effective" not in df.columns and "Chla" in df.columns:
+                df["Chla_effective"] = df["Chla"]
+            if "NDWI" not in df.columns:
+                if "NDWI_B8A" in df.columns:
+                    df["NDWI"] = df["NDWI_B8A"]
+                elif "NDWI_B8" in df.columns:
+                    df["NDWI"] = df["NDWI_B8"]
+            self.gloria_df = df
+        except Exception as exc:
+            self.gloria_df = None
+            self.load_errors["gloria_cleaned"] = str(exc)
+
     def is_ready(self) -> bool:
         return (
             self.anomalies_df is not None
@@ -330,9 +413,12 @@ class DataLoader:
             records.append(
                 {
                     "date": str(row["date"]),
+                    "scene_id": _clean_str(row.get("scene_id")),
                     "NDWI_med": _clean_float(row.get("NDWI_med")),
                     "NDCI_med": _clean_float(row.get("NDCI_med")),
                     "NDTI_med": _clean_float(row.get("NDTI_med")),
+                    "NDCI_p90": _clean_float(row.get("NDCI_p90")),
+                    "NDTI_p90": _clean_float(row.get("NDTI_p90")),
                     "pred_chla_proxy": _clean_float(row.get("pred_chla_proxy")),
                     "pred_tss_proxy": _clean_float(row.get("pred_tss_proxy")),
                     "baseline_anomaly_score": _clean_float(row.get("baseline_anomaly_score")),
@@ -342,6 +428,7 @@ class DataLoader:
                     "anomaly_drivers": _clean_str(row.get("anomaly_drivers")),
                     "sufficient_history": _clean_bool(row.get("sufficient_history")),
                     "tile_cloud_pct": _clean_float(row.get("tile_cloud_pct")),
+                    "local_cloud_pct": _clean_float(row.get("local_cloud_pct")),
                     "selected_water_px": _clean_int(row.get("selected_water_px")),
                 }
             )
@@ -470,3 +557,215 @@ class DataLoader:
         summary: Any,
     ) -> None:
         self.summary_cache[(water_body_id, observation_date, risk_level)] = summary
+
+    def get_patch_archive(self, water_body_id: str) -> dict[str, Any] | None:
+        self.validate_water_body_id(water_body_id)
+        return self.patches.get(water_body_id)
+
+    def get_patch_layer(
+        self,
+        water_body_id: str,
+        observation_date: str | None,
+        layer: str,
+    ) -> dict[str, Any]:
+        """Extract a 64x64 spectral grid for `NDWI`, `NDCI`, or `NDTI` from loaded NPZ patches."""
+        self.validate_water_body_id(water_body_id)
+        archive = self.patches.get(water_body_id)
+        if archive is None:
+            raise FileNotFoundError(
+                f"Patch archive unavailable for '{water_body_id}'."
+            )
+        dates: list[str] = archive["dates"]
+        if not dates:
+            raise ObservationDateNotFoundError(f"No patch dates available for '{water_body_id}'.")
+        if observation_date is None:
+            target_date = dates[-1]
+        elif observation_date not in dates:
+            raise ObservationDateNotFoundError(
+                f"Patch date '{observation_date}' not found for '{water_body_id}'."
+            )
+        else:
+            target_date = observation_date
+
+        layer_key = layer.strip().upper()
+        if layer_key not in ("NDWI", "NDCI", "NDTI"):
+            raise ValueError(f"Unsupported spectral layer '{layer}'. Expected NDWI, NDCI, or NDTI.")
+
+        t_idx = dates.index(target_date)
+        frame = archive["patches"][t_idx]
+        channels: list[str] = archive["channel_names"]
+        bounds: list[float] = archive["bounds"]
+        ch_map = {name: i for i, name in enumerate(channels)}
+        if "water_mask" not in ch_map:
+            raise ValueError("Patch archive missing 'water_mask' channel.")
+        water_mask = frame[ch_map["water_mask"]] > 0.5
+
+        if layer_key == "NDWI":
+            nir_key = "B8A" if "B8A" in ch_map else ("B08" if "B08" in ch_map else None)
+            if "B03" not in ch_map or nir_key is None:
+                raise ValueError("Patch archive missing B03 or NIR channel for NDWI.")
+            b03 = frame[ch_map["B03"]].astype(np.float32)
+            nir = frame[ch_map[nir_key]].astype(np.float32)
+            denom = b03 + nir
+            with np.errstate(divide="ignore", invalid="ignore"):
+                grid = np.where(np.abs(denom) > 1e-6, (b03 - nir) / denom, np.nan)
+            vmin, vmax = -0.2, 0.6
+        elif layer_key == "NDCI":
+            if "NDCI" in ch_map:
+                grid = frame[ch_map["NDCI"]].astype(np.float32)
+            elif "B05" in ch_map and "B04" in ch_map:
+                b05 = frame[ch_map["B05"]].astype(np.float32)
+                b04 = frame[ch_map["B04"]].astype(np.float32)
+                denom = b05 + b04
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    grid = np.where(np.abs(denom) > 1e-6, (b05 - b04) / denom, np.nan)
+            else:
+                raise ValueError("Patch archive missing NDCI channels.")
+            vmin, vmax = -0.2, 0.5
+        else:
+            if "NDTI" in ch_map:
+                grid = frame[ch_map["NDTI"]].astype(np.float32)
+            elif "B04" in ch_map and "B03" in ch_map:
+                b04 = frame[ch_map["B04"]].astype(np.float32)
+                b03 = frame[ch_map["B03"]].astype(np.float32)
+                denom = b04 + b03
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    grid = np.where(np.abs(denom) > 1e-6, (b04 - b03) / denom, np.nan)
+            else:
+                raise ValueError("Patch archive missing NDTI channels.")
+            vmin, vmax = -0.3, 0.4
+
+        grid_list = [
+            [float(v) if math.isfinite(float(v)) else None for v in row]
+            for row in grid
+        ]
+        mask_list = [[bool(v) for v in row] for row in water_mask]
+        return {
+            "lake_id": water_body_id,
+            "date": target_date,
+            "layer": layer_key,
+            "bounds": bounds,
+            "vmin": vmin,
+            "vmax": vmax,
+            "grid": grid_list,
+            "water_mask": mask_list,
+        }
+
+    def get_gloria_summary(self) -> dict[str, Any]:
+        """Return GLORIA summary statistics and clean sample records."""
+        total_scenes = int(len(self.anomalies_df)) if self.anomalies_df is not None else 0
+        total_sites = (
+            int(self.anomalies_df["lake_id"].nunique())
+            if self.anomalies_df is not None and "lake_id" in self.anomalies_df.columns
+            else len(OFFICIAL_LAKE_IDS)
+        )
+        if self.gloria_df is None or self.gloria_df.empty:
+            return {
+                "available": False,
+                "source": None,
+                "total_rows": 0,
+                "valid_chla_count": 0,
+                "valid_tss_count": 0,
+                "total_sentinel_scenes": total_scenes,
+                "total_sites": total_sites,
+                "scatter_rows": [],
+                "sample_rows": [],
+            }
+
+        df = self.gloria_df
+        valid_chla = int(df["Chla_effective"].notna().sum()) if "Chla_effective" in df.columns else 0
+        valid_tss = int(df["TSS"].notna().sum()) if "TSS" in df.columns else 0
+
+        scatter_rows: list[dict[str, Any]] = []
+        if {"Chla_effective", "TSS"}.issubset(df.columns):
+            sub = df.dropna(subset=["Chla_effective", "TSS"])
+            sub = sub[(sub["Chla_effective"] > 0) & (sub["TSS"] > 0)]
+            if len(sub) > 1500:
+                sub = sub.sample(n=1500, random_state=42)
+            for _, r in sub.iterrows():
+                scatter_rows.append(
+                    {
+                        "Chla_effective": _clean_float(r.get("Chla_effective")),
+                        "TSS": _clean_float(r.get("TSS")),
+                        "Site_name": _clean_str(r.get("Site_name")) or "Unknown site",
+                        "Country": _clean_str(r.get("Country")) or "",
+                    }
+                )
+
+        preview_cols = [
+            c
+            for c in (
+                "GLORIA_ID",
+                "Site_name",
+                "Country",
+                "Date_Time_UTC",
+                "Chla_effective",
+                "TSS",
+                "Turbidity",
+                "NDWI",
+                "NDCI",
+                "NDTI",
+            )
+            if c in df.columns
+        ]
+        sample_rows: list[dict[str, Any]] = []
+        for _, r in df[preview_cols].head(200).iterrows():
+            rec: dict[str, Any] = {}
+            for col in preview_cols:
+                val = r.get(col)
+                if col in ("GLORIA_ID", "Site_name", "Country", "Date_Time_UTC"):
+                    rec[col] = _clean_str(val)
+                else:
+                    rec[col] = _clean_float(val)
+            sample_rows.append(rec)
+
+        return {
+            "available": True,
+            "source": "data/processed/gloria_cleaned.csv",
+            "total_rows": int(len(df)),
+            "valid_chla_count": valid_chla,
+            "valid_tss_count": valid_tss,
+            "total_sentinel_scenes": total_scenes,
+            "total_sites": total_sites,
+            "scatter_rows": scatter_rows,
+            "sample_rows": sample_rows,
+        }
+
+    def get_artifact_inventory(self) -> list[dict[str, Any]]:
+        """Inspect persisted processed data, boundaries, patches, and model artifacts on disk."""
+        checks: list[tuple[str, str]] = [
+            ("sentinel_anomalies", "data/processed/sentinel_anomalies.csv"),
+            ("sentinel_final_predictions", "data/processed/sentinel_final_predictions.csv"),
+            ("sentinel_timeseries", "data/processed/sentinel_timeseries.csv"),
+            ("spatial_hotspots", "data/processed/spatial_hotspots.json"),
+            ("gloria_cleaned", "data/processed/gloria_cleaned.csv"),
+            ("anomaly_benchmark", "data/processed/anomaly_benchmark.csv"),
+            ("gloria_raw_meta", "data/raw/gloria/GLORIA_meta_and_lab.csv"),
+            ("gloria_raw_qc", "data/raw/gloria/GLORIA_qc_flags.csv"),
+            ("gloria_raw_rrs", "data/raw/gloria/GLORIA_Rrs.csv"),
+            ("metrics_comparison", "models/metrics_comparison.json"),
+            ("baseline_metrics", "models/baseline_metrics.json"),
+            ("cnn_lstm_metrics", "models/cnn_lstm_metrics.json"),
+            ("onnx_benchmark", "models/onnx_benchmark_results.json"),
+            ("cnn_lstm_fp32_onnx", "models/cnn_lstm_fp32.onnx"),
+            ("cnn_lstm_int8_onnx", "models/cnn_lstm_int8.onnx"),
+            ("baseline_chla_pkl", "models/baseline_chla.pkl"),
+            ("baseline_tss_pkl", "models/baseline_tss.pkl"),
+        ]
+        for lid in OFFICIAL_LAKE_IDS:
+            checks.append((f"boundary_{lid}", f"data/processed/lake_boundaries/{lid}.geojson"))
+            checks.append((f"patch_{lid}", f"data/processed/sentinel_patches/{lid}.npz"))
+
+        items: list[dict[str, Any]] = []
+        for name, rel in checks:
+            p = self.root_dir / rel
+            exists = p.is_file()
+            items.append(
+                {
+                    "name": name,
+                    "rel_path": rel,
+                    "exists": exists,
+                    "size_kb": round(p.stat().st_size / 1024.0, 1) if exists else 0.0,
+                }
+            )
+        return items

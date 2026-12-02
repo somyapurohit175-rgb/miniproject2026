@@ -10,18 +10,25 @@ from typing import Any
 
 import branca.element as element
 import folium
-import matplotlib
+from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 from PIL import Image
 
+from frontend.data_loader import normalize_overlay_layer_key
 from frontend.styles import PALETTE
 
 OVERLAY_OPTIONS = [
     "Hotspot Risk",
-    "NDWI",
-    "NDCI",
-    "NDTI",
+    "NDWI Water Mask",
+    "NDCI Chlorophyll",
+    "NDTI Turbidity",
 ]
+
+_LAYER_COLORMAPS: dict[str, tuple[list[str], float, str]] = {
+    "NDWI": (["#C7DFE9", "#5B9BB8", "#145369"], 0.62, "NDWI (-0.2 to +0.6)"),
+    "NDCI": (["#E9F0DF", "#84A93C", "#3B591E"], 0.78, "NDCI (-0.2 to +0.5)"),
+    "NDTI": (["#F5E9DC", "#C68B59", "#7D4627"], 0.78, "NDTI (-0.3 to +0.4)"),
+}
 
 
 def _finite_float(val: Any) -> float | None:
@@ -53,7 +60,7 @@ def _severity_style(severity: float) -> tuple[str, str, str]:
     return "LOW", "L", PALETTE["risk_low"]
 
 
-def _rgba_data_url_from_patch(patch_layer: dict[str, Any], layer_name: str) -> str:
+def _rgba_data_url_from_patch(patch_layer: dict[str, Any], layer_key: str) -> str:
     """Convert a real 64x64 float32 water-masked spectral grid into a base64 PNG data URL."""
     grid = np.asarray(patch_layer["grid"], dtype=np.float32)
     mask = np.asarray(patch_layer["water_mask"], dtype=bool)
@@ -61,10 +68,10 @@ def _rgba_data_url_from_patch(patch_layer: dict[str, Any], layer_name: str) -> s
     vmax = float(patch_layer["vmax"])
 
     norm = np.clip((np.nan_to_num(grid, nan=vmin) - vmin) / max(vmax - vmin, 1e-6), 0.0, 1.0)
-    cmap_name = {"NDWI": "Blues", "NDCI": "YlGn", "NDTI": "YlOrBr"}.get(layer_name, "viridis")
-    cmap = matplotlib.colormaps[cmap_name]
+    ramp_colors = _LAYER_COLORMAPS.get(layer_key, (["#E2E8F0", "#0284C7"], 0.75, ""))[0]
+    cmap = LinearSegmentedColormap.from_list(f"aw_{layer_key.lower()}", ramp_colors)
     rgba = (cmap(norm) * 255.0).astype(np.uint8)
-    rgba[..., 3] = np.where(mask & np.isfinite(grid), 185, 0)
+    rgba[..., 3] = np.where(mask & np.isfinite(grid), 210, 0)
 
     img = Image.fromarray(rgba, mode="RGBA")
     buf = io.BytesIO()
@@ -89,9 +96,19 @@ def _build_popup_html(
     signal = str(hotspot.get("dominant_signal") or "unknown").replace("_", " ")
     hid = str(hotspot.get("hotspot_id") or "hotspot")
     px = int(_finite_float(hotspot.get("pixel_count")) or 0)
+    rule = str(row.get("risk_rule_triggered") or "Unavailable")
+    expl = row.get("risk_explanation") or (
+        (row.get("supporting_evidence") or [None])[0]
+    )
+    expl_html = (
+        f'<div style="margin-top:6px; padding-top:5px; border-top:1px solid #E2E8F0; '
+        f'font-size:11px; color:#475569;">{escape(str(expl))}</div>'
+        if expl
+        else ""
+    )
 
     return f"""
-<div style="font-family:'Inter','Segoe UI',sans-serif; color:#0F172A; width:100%; max-width:270px; font-size:12px; line-height:1.4;">
+<div style="font-family:'Inter','Segoe UI',sans-serif; color:#0F172A; width:100%; max-width:275px; font-size:12px; line-height:1.4;">
   <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; border-bottom:1px solid #E2E8F0; padding-bottom:5px; margin-bottom:6px;">
     <span style="font-family:'JetBrains Mono',monospace; font-weight:600; font-size:11.5px; word-break:break-word;">{escape(hid)}</span>
     <span style="background:{hex_color}; color:#FFFFFF; font-size:10px; font-weight:600; padding:2px 6px; border-radius:6px; white-space:nowrap;">{code} &middot; {tier}</span>
@@ -103,8 +120,9 @@ def _build_popup_html(
     <tr><td style="color:#475569; padding:2px 4px 2px 0;">Peak NDCI / NDTI</td><td style="text-align:right; font-family:'JetBrains Mono',monospace;">{_fmt(hotspot.get('peak_ndci'), 4)} / {_fmt(hotspot.get('peak_ndti'), 4)}</td></tr>
     <tr><td style="color:#475569; padding:2px 4px 2px 0;">Scene NDWI/CI/TI</td><td style="text-align:right; font-family:'JetBrains Mono',monospace;">{_fmt(row.get('NDWI_med'), 3)} / {_fmt(row.get('NDCI_med'), 3)} / {_fmt(row.get('NDTI_med'), 3)}</td></tr>
     <tr><td style="color:#475569; padding:2px 4px 2px 0;">Est. Chl-a / TSS</td><td style="text-align:right; font-family:'JetBrains Mono',monospace;">{_fmt(row.get('chla_est_ug_l'), 1, ' &micro;g/L')} &middot; {_fmt(row.get('tss_est_mg_l'), 1, ' mg/L')}</td></tr>
-    <tr><td style="color:#475569; padding:2px 4px 2px 0;">Triggered Rule</td><td style="text-align:right; font-family:'JetBrains Mono',monospace; word-break:break-word;">{escape(str(row.get('risk_rule_triggered') or 'Unavailable'))}</td></tr>
+    <tr><td style="color:#475569; padding:2px 4px 2px 0;">Triggered Rule</td><td style="text-align:right; font-family:'JetBrains Mono',monospace; word-break:break-word;">{escape(rule)}</td></tr>
   </table>
+  {expl_html}
 </div>
 """
 
@@ -141,6 +159,7 @@ def build_water_body_map(
         return None, "Water body center coordinates are missing or invalid; map cannot be rendered."
 
     center_lat, center_lon = center
+    layer_key = normalize_overlay_layer_key(overlay)
     fmap = folium.Map(
         location=[center_lat, center_lon],
         zoom_start=14,
@@ -148,7 +167,6 @@ def build_water_body_map(
         control_scale=True,
     )
 
-    # Anti-clipping CSS for Leaflet tooltips, popups, and attribution inside iframe
     popup_css = """
 <style>
   .leaflet-popup-content-wrapper {
@@ -157,7 +175,7 @@ def build_water_body_map(
   }
   .leaflet-popup-content {
     margin: 10px 12px !important;
-    max-height: 260px !important;
+    max-height: 270px !important;
     overflow-y: auto !important;
     width: auto !important;
   }
@@ -168,15 +186,21 @@ def build_water_body_map(
     font-family: 'Inter', 'Segoe UI', sans-serif !important;
     font-size: 11.5px !important;
   }
+  path.leaflet-interactive {
+    transition: stroke-width 150ms ease, fill-opacity 180ms ease;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    path.leaflet-interactive { transition: none !important; }
+  }
 </style>
 """
     fmap.get_root().header.add_child(element.Element(popup_css))
 
-    # Public, keyless tile layers with proper attribution
+    # Public, keyless tile layers (CartoDB Positron, OpenStreetMap, Esri Satellite)
     folium.TileLayer(
-        tiles="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-        attr='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-        name="OpenStreetMap (Street)",
+        tiles="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
+        attr='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+        name="CartoDB Positron (Clean)",
         overlay=False,
         control=True,
         show=True,
@@ -186,7 +210,7 @@ def build_water_body_map(
     folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         attr="Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics",
-        name="Esri World Imagery",
+        name="Esri World Imagery (Satellite)",
         overlay=False,
         control=True,
         show=False,
@@ -194,13 +218,13 @@ def build_water_body_map(
     ).add_to(fmap)
 
     folium.TileLayer(
-        tiles="https://tile.opentopomap.org/{z}/{x}/{y}.png",
-        attr='Map data: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, SRTM | Map style: &copy; <a href="https://opentopomap.org">OpenTopoMap</a>',
-        name="OpenTopoMap",
+        tiles="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        attr='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        name="OpenStreetMap (Street)",
         overlay=False,
         control=True,
         show=False,
-        max_zoom=17,
+        max_zoom=19,
     ).add_to(fmap)
 
     if has_bbox:
@@ -208,7 +232,7 @@ def build_water_body_map(
         ne = [float(bbox[3]), float(bbox[2])]
         fmap.fit_bounds([sw, ne], padding=(18, 18))
 
-    # Render verified GeoJSON boundary if present, else SPEC.md bounding box
+    # Keep verified GeoJSON boundary visible across all layer modes
     if boundary:
         folium.GeoJson(
             _geojson_payload(boundary, str(water_body.get("lake_name") or "Water Body")),
@@ -216,11 +240,10 @@ def build_water_body_map(
             style_function=lambda _f: {
                 "color": PALETTE["accent_primary"],
                 "weight": 2.2,
-                "opacity": 0.9,
+                "opacity": 0.92,
                 "fillColor": "#BAE6FD",
-                "fillOpacity": 0.14,
+                "fillOpacity": 0.16 if layer_key == "Hotspot Risk" else 0.06,
             },
-            tooltip=folium.Tooltip(f"{water_body['lake_name']} (Verified GeoJSON Boundary)", sticky=True),
         ).add_to(fmap)
     elif has_bbox:
         sw = [float(bbox[1]), float(bbox[0])]
@@ -234,15 +257,11 @@ def build_water_body_map(
             fill=True,
             fill_color="#94A3B8",
             fill_opacity=0.08,
-            tooltip=folium.Tooltip(
-                f"{water_body['lake_name']} SPEC.md Bounding Box (GeoJSON polygon missing)",
-                sticky=True,
-            ),
         ).add_to(fmap)
 
     # Render spectral raster ONLY if true 64x64 patch grid exists
     spectral_notice: str | None = None
-    if overlay in ("NDWI", "NDCI", "NDTI"):
+    if layer_key in ("NDWI", "NDCI", "NDTI"):
         if patch_layer is not None:
             p_bounds = patch_layer.get("bounds") or []
             if (
@@ -250,19 +269,24 @@ def build_water_body_map(
                 and _valid_coords(p_bounds[1], p_bounds[0]) is not None
                 and _valid_coords(p_bounds[3], p_bounds[2]) is not None
             ):
-                data_url = _rgba_data_url_from_patch(patch_layer, overlay)
+                data_url = _rgba_data_url_from_patch(patch_layer, layer_key)
+                opacity_val = _LAYER_COLORMAPS[layer_key][1]
                 folium.raster_layers.ImageOverlay(
                     image=data_url,
                     bounds=[[float(p_bounds[1]), float(p_bounds[0])], [float(p_bounds[3]), float(p_bounds[2])]],
-                    opacity=0.82,
-                    name=f"{overlay} 64x64 Spectral Raster ({patch_layer['date']})",
+                    opacity=opacity_val,
+                    name=f"{overlay} 64x64 Spatial Raster ({patch_layer['date']})",
                     interactive=False,
                     cross_origin=False,
                 ).add_to(fmap)
+            else:
+                spectral_notice = (
+                    f"{overlay} spatial raster overlay bounds are invalid for {water_body['lake_id']}."
+                )
         else:
             spectral_notice = (
                 f"{overlay} spatial raster overlay cannot be displayed because "
-                f"data/processed/sentinel_patches/{water_body['lake_id']}.npz is unavailable."
+                f"data/processed/sentinel_patches/{water_body['lake_id']}.npz is unavailable for this observation."
             )
 
     # Render actual hotspot markers only when validated coordinates exist
@@ -275,6 +299,16 @@ def build_water_body_map(
         tier, code, hex_color = _severity_style(sev)
         radius = 6.0 + max(0.0, min(1.0, sev)) * 10.0
         popup_html = _build_popup_html(hs, latest_row=latest_row)
+        if tier == "HIGH":
+            folium.CircleMarker(
+                location=[lat_f, lon_f],
+                radius=radius + 5.0,
+                color=hex_color,
+                weight=1.4,
+                opacity=0.45,
+                fill=False,
+                interactive=False,
+            ).add_to(fmap)
         folium.CircleMarker(
             location=[lat_f, lon_f],
             radius=radius,
@@ -289,24 +323,37 @@ def build_water_body_map(
                 sticky=True,
                 direction="auto",
             ),
-            popup=folium.Popup(popup_html, max_width=290, min_width=220),
+            popup=folium.Popup(popup_html, max_width=295, min_width=225),
         ).add_to(fmap)
 
     folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
 
+    ramp_block = ""
+    if layer_key in _LAYER_COLORMAPS:
+        colors, _, ramp_label = _LAYER_COLORMAPS[layer_key]
+        grad = f"linear-gradient(90deg, {colors[0]}, {colors[1]}, {colors[2]})"
+        ramp_block = (
+            f'<div style="margin-top:5px; padding-top:4px; border-top:1px solid #E2E8F0;">'
+            f'<div style="font-size:10px; color:#475569; margin-bottom:2px;">{escape(ramp_label)}</div>'
+            f'<div style="height:7px; width:100%; border-radius:4px; background:{grad}; border:1px solid #CBD5E1;"></div>'
+            f'</div>'
+        )
+
     legend_html = f"""
 <div style="
-  position: fixed; bottom: 26px; left: 12px; z-index: 450; pointer-events: none;
-  background: rgba(255,255,255,0.94); border: 1px solid #E2E8F0;
-  border-radius: 8px; padding: 7px 10px; font-family:'Inter','Segoe UI',sans-serif;
-  font-size: 11px; color: #0F172A; box-shadow: 0 2px 6px rgba(15,23,42,0.08);
+  position: fixed; bottom: 14px; right: 12px; z-index: 450; pointer-events: none;
+  background: rgba(255,255,255,0.96); border: 1px solid #CBD5E1;
+  border-radius: 8px; padding: 7px 11px; font-family:'Inter','Segoe UI',sans-serif;
+  font-size: 11px; color: #0F172A; box-shadow: 0 2px 8px rgba(15,23,42,0.10);
+  max-width: calc(100% - 24px);
 ">
-  <div style="font-weight:700; color:#0284C7; margin-bottom:3px;">{escape(overlay)} Layer</div>
-  <div style="display:flex; gap:9px; align-items:center; flex-wrap:wrap;">
-    <span><b style="color:#059669;">&#9679; L</b> Low (&lt;0.40)</span>
-    <span><b style="color:#D97706;">&#9679; M</b> Med (0.40–0.69)</span>
-    <span><b style="color:#DC2626;">&#9679; H</b> High (&ge;0.70)</span>
+  <div style="font-weight:700; color:#0284C7; margin-bottom:4px;">{escape(overlay)} &middot; Hotspot Risk</div>
+  <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+    <span style="white-space:nowrap;"><b style="color:#059669;">&#9679; L</b> Low (&lt;0.40)</span>
+    <span style="white-space:nowrap;"><b style="color:#D97706;">&#9679; M</b> Medium (0.40–0.69)</span>
+    <span style="white-space:nowrap;"><b style="color:#DC2626;">&#9679; H</b> High (&ge;0.70)</span>
   </div>
+  {ramp_block}
 </div>
 """
     fmap.get_root().html.add_child(element.Element(legend_html))

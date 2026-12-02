@@ -2,7 +2,7 @@
 
 **Project:** Spatio-Temporal Satellite Water Contamination Analysis & Illegal Dumping Detection Engine  
 **Team ID:** 30 | **Repo:** `miniproject2026`  
-**Branch:** `feat/data-ml` | **Status:** Day 1–3 Data, ML, ONNX Export & Risk Engine Complete; FastAPI & Streamlit Integration Pending
+**Branch:** `integration` | **Status:** Day 1–4 Complete & Integrated (ML Pipeline, CPU ONNX Serving, FastAPI Backend & Connected Streamlit Dashboard)
 
 ---
 
@@ -194,9 +194,19 @@ Generated from verified `models/cnn_lstm_fp32.onnx` inference and validation-onl
 
 ---
 
-## 8. FastAPI JSON Contract (Base URL: `/api`) — Target Contract (Integration Pending)
+## 8. FastAPI JSON Contract (Base URL: `/api`) — Implemented Contract
 
-> **Implementation Status:** `backend/risk_engine.py` and `backend/test_risk_engine.py` are complete and verified. `backend/main.py` and `frontend/app.py` are currently empty scaffolds awaiting Day 4 integration.
+> **Implementation Status:** `backend/main.py`, `backend/routers/water_bodies.py`, `backend/services/`, `shared/`, and `frontend/app.py` (`frontend/api_client.py`) are implemented and verified end-to-end.
+>
+> **Additional Integration Endpoints (supporting the Streamlit dashboard without altering 8.1–8.4 contracts):**
+> - `GET /api/health` — Backend readiness, dataset/model component load status, and loaded water body count.
+> - `GET /api/water-bodies/{water_body_id}/timeseries` — CNN-LSTM FP32 prediction series from `sentinel_final_predictions.csv` (supports `start_date`, `end_date`).
+> - `GET /api/water-bodies/{water_body_id}/observations` — Model-aware (`CNN-LSTM (ONNX FP32)`, `CNN-LSTM (ONNX INT8)`, `Baseline (RF + MAD Z-Score)`) observations with date filtering, thresholds, hotspots, and deterministic Risk Engine results.
+> - `GET /api/water-bodies/{water_body_id}/patch-layer` — Real `64x64` spectral raster (`NDWI`, `NDCI`, `NDTI`) from `sentinel_patches/{lake_id}.npz`.
+> - `GET /api/water-bodies/{water_body_id}/analysis` — Combined historical/latest observations, deterministic risk, hotspots, and cached incident summary.
+> - `GET /api/metrics` & `GET /api/evaluation` — Model evaluation JSONs and disk artifact inventory.
+> - `GET /api/gloria` — QC-passed GLORIA summary statistics and sample records.
+> - `POST /api/water-bodies/{water_body_id}/refresh` & `POST /api/water-bodies/{water_body_id}/fetch-latest` — Read-only Planetary Computer STAC availability check and on-demand scene processing (without mutating persisted datasets).
 >
 > **Mandatory Scientific Disclaimer:** Every API response must include a disclaimer stating that reported metrics, anomaly scores, proxy concentrations, hotspots, and risk tiers are satellite-derived screening estimates and **not** laboratory-confirmed pollution measurements.
 
@@ -432,6 +442,7 @@ Generates a structured screening incident report combining deterministic `Risk E
 ```
 - `date` (`string | null`, optional, `YYYY-MM-DD`): Observation date to report. Defaults to the lake's latest chronological date. Returns `400 Bad Request` on invalid date format or `404 Not Found` if missing for that lake.
 - `include_llm_summary` (`boolean`, optional, default `true`): Uses the configured LLM summarizer when `true`, falling back to a deterministic structured template if the LLM service is unreachable.
+- `model`, `anomaly_thresh`, `chla_bloom`, `tss_high` (optional, default `null`): Optional UI-driven model engine (`"CNN-LSTM (ONNX FP32)" | "CNN-LSTM (ONNX INT8)" | "Baseline (RF + MAD Z-Score)"`) and threshold overrides; omitted in standard Section 8.4 requests.
 
 **Response Fields (`200 OK`):**
 - `lake_id` (`string`, required)
@@ -533,5 +544,6 @@ Generates a structured screening incident report combining deterministic `Risk E
 | `models/metrics_comparison.json` | `ml/04_cnn_lstm_colab.ipynb` | Completed | Combined Day 2, Day 3, and ONNX deployment comparison |
 | `docs/figures/*.png` | `ml/01`–`04` | Completed | `15` evaluation, verification, and training loss figures |
 | `backend/risk_engine.py`, `test_risk_engine.py` | Day 2 backend | Completed | Deterministic risk engine + `8/8` passing unit tests |
-| `backend/main.py` | Day 4 backend | Planned (empty) | FastAPI REST server implementing Section 8 contract |
-| `frontend/app.py` | Day 4 frontend | Planned (empty) | Streamlit + Folium geospatial screening dashboard |
+| `backend/main.py`, `routers/`, `services/`, `schemas.py` | Day 4 backend | Completed | FastAPI REST server implementing Section 8 + ONNX/RF/patch/GLORIA integration |
+| `shared/risk_engine.py`, `shared/llm_summary.py` | Day 4 shared | Completed | Shared risk wrapper & guardrailed 3-tier LLM/fallback summary generator |
+| `frontend/app.py`, `api_client.py`, modules | Day 4 frontend | Completed | Streamlit + Folium + Plotly dashboard connected via HTTP to FastAPI backend |

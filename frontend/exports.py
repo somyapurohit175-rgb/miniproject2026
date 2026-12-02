@@ -7,6 +7,9 @@ import math
 import textwrap
 from typing import Any
 
+import matplotlib
+
+matplotlib.use("Agg")
 from matplotlib.backends.backend_pdf import PdfPages
 import matplotlib.pyplot as plt
 import numpy as np
@@ -123,32 +126,45 @@ def build_inspection_pdf_bytes(
             y -= 0.021
 
         y -= 0.014
-        ax.text(0.06, y, "2. DETERMINISTIC ASSESSMENT & SUPPORTING OBSERVATIONS", fontsize=10, fontweight="bold", color=PALETTE["accent_primary"])
-        y -= 0.023
+        ax.text(0.06, y, "2. DETERMINISTIC ASSESSMENT & INCIDENT SUMMARY", fontsize=10, fontweight="bold", color=PALETTE["accent_primary"])
+        y -= 0.022
+        raw_obs = report.get("supporting_observations") or []
+        obs_str = " | ".join(raw_obs) if isinstance(raw_obs, list) else str(raw_obs or "None recorded.")
+        rules_list = report.get("triggered_rules") or []
+        rules_str = ", ".join(str(r) for r in rules_list) if rules_list else str(report.get("risk_rule_triggered") or "N/A")
+        summary_src = str(report.get("summary_source") or "Deterministic Template")
+
         sections = [
-            ("Event Category", str(report.get("event_type") or "Unavailable")),
+            ("Event Category & Source", f"{report.get('event_type') or 'Unavailable'}  |  Summary Source: {summary_src}"),
+            ("Triggered Rules", rules_str),
             ("Affected Location", str(report.get("affected_location") or "Unavailable")),
-            ("Supporting Observations", " | ".join(report.get("supporting_observations") or ["None recorded."])),
+            ("Supporting Observations", obs_str),
             ("Recommended Field Action", str(report.get("recommended_action") or "Unavailable")),
         ]
         for lbl, body in sections:
+            if y < 0.24:
+                break
             ax.text(0.06, y, f"{lbl}:", fontsize=9, fontweight="bold", color=PALETTE["ink_primary"])
-            y -= 0.017
-            for line in textwrap.wrap(body, width=95):
-                ax.text(0.075, y, line, fontsize=8.6, color=PALETTE["ink_primary"])
-                y -= 0.017
-            y -= 0.007
+            y -= 0.016
+            for line in textwrap.wrap(body, width=95)[:5]:
+                if y < 0.20:
+                    break
+                ax.text(0.075, y, line, fontsize=8.4, color=PALETTE["ink_primary"])
+                y -= 0.0155
+            y -= 0.006
 
         hotspots = report.get("supporting_hotspots") or []
-        y -= 0.01
+        y -= 0.008
         ax.text(0.06, y, f"3. RANKED SPATIAL HOTSPOTS ({len(hotspots)})", fontsize=10, fontweight="bold", color=PALETTE["accent_primary"])
-        y -= 0.022
+        y -= 0.02
         if not hotspots:
-            ax.text(0.075, y, "No spatial hotspots recorded for this observation date.", fontsize=8.6, color=PALETTE["ink_secondary"])
+            ax.text(0.075, y, "No spatial hotspots recorded for this observation date.", fontsize=8.5, color=PALETTE["ink_secondary"])
         else:
             ax.text(0.06, y, "Rank  Hotspot ID                     Lat        Lon        Px   Sev    Signal", fontsize=8, fontweight="bold", color=PALETTE["accent_primary"], family="monospace")
-            y -= 0.018
-            for idx, hs in enumerate(hotspots[:10], start=1):
+            y -= 0.017
+            for idx, hs in enumerate(hotspots[:8], start=1):
+                if y < 0.125:
+                    break
                 row_txt = (
                     f"#{idx:<3d}  {str(hs.get('hotspot_id', ''))[:28]:<28s}  "
                     f"{_fmt(hs.get('lat'), 5):>8s}  {_fmt(hs.get('lon'), 5):>8s}  "
@@ -156,7 +172,7 @@ def build_inspection_pdf_bytes(
                     f"{str(hs.get('dominant_signal', ''))}"
                 )
                 ax.text(0.06, y, row_txt, fontsize=8, color=PALETTE["ink_primary"], family="monospace")
-                y -= 0.017
+                y -= 0.016
 
         ax.add_patch(plt.Rectangle((0.06, 0.045), 0.88, 0.055, facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=1.0))
         fy = 0.082

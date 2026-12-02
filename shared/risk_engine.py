@@ -212,3 +212,98 @@ def calculate_risk(
         anomaly_score=res.anomaly_score,
         hotspot_count=res.hotspot_count,
     )
+
+
+def evaluate_observation_risk(
+    *,
+    anomaly_score: float | None,
+    hotspots: Sequence[Mapping[str, Any]] | None,
+    chla_val: float | None,
+    tss_val: float | None,
+    z_threshold: float = 2.0,
+    risk_medium_min: float | None = None,
+    risk_high_min: float = 4.5,
+    chla_threshold: float = 30.0,
+    tss_threshold: float = 50.0,
+    anomaly_drivers: str | None = None,
+    historical_obs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Single authoritative observation-level risk evaluator delegating to `calculate_risk`."""
+    hs_list = [dict(h) for h in (hotspots or [])]
+    hs_count = len(hs_list) if hotspots is not None else None
+
+    sev_vals = [float(h["severity_score"]) for h in hs_list if _is_finite(h.get("severity_score"))]
+    max_sev = max(sev_vals, default=None)
+    dom_signals = [str(h.get("dominant_signal") or "unknown") for h in hs_list] or None
+
+    if risk_medium_min is not None:
+        med_min = max(0.0, float(risk_medium_min))
+        anomaly_thresh_override: float | None = med_min
+    elif abs(float(z_threshold) - 2.0) <= 1e-9:
+        med_min = 2.5
+        anomaly_thresh_override = None
+    else:
+        med_min = max(0.0, float(z_threshold))
+        anomaly_thresh_override = med_min
+
+    high_min = max(float(risk_high_min), med_min + (2.0 if med_min > float(risk_high_min) else 0.0))
+    cfg = RiskConfig(
+        anomaly_medium_min=med_min,
+        anomaly_high_min=high_min,
+        min_hotspots_for_elevation=1,
+        enable_cnn_lstm_rule=False,
+        anomaly_thresh=anomaly_thresh_override,
+        tss_high=float(tss_threshold),
+        chla_bloom=float(chla_threshold),
+    )
+
+    clean_anom = float(anomaly_score) if _is_finite(anomaly_score) else None
+    clean_chla = float(chla_val) if _is_finite(chla_val) else None
+    clean_tss = float(tss_val) if _is_finite(tss_val) else None
+
+    obs_payload = {
+        "anomaly_score": clean_anom,
+        "hotspot_count": hs_count,
+        "hotspots": hs_list,
+        "max_hotspot_severity": max_sev,
+        "dominant_signals": dom_signals,
+        "anomaly_drivers": anomaly_drivers,
+        "pred_chla_proxy": clean_chla,
+        "pred_tss_proxy": clean_tss,
+    }
+    result = calculate_risk(obs_payload, historical_obs=historical_obs, config=cfg)
+
+    chla_exceeded = clean_chla is not None and clean_chla >= float(chla_threshold)
+    tss_exceeded = clean_tss is not None and clean_tss >= float(tss_threshold)
+    risk_explanation: str | None = None
+    if result.risk_level == "LOW" and (chla_exceeded or tss_exceeded):
+        if result.anomaly_score is None:
+            risk_explanation = (
+                "Proxy concentration exceeds its chart reference cutoff, but this scene is in the model warm-up window "
+                "(no anomaly Z-score yet), so SPEC.md §5.3 conservative rules keep risk at LOW."
+            )
+        elif result.anomaly_score < med_min:
+            risk_explanation = (
+                f"Proxy concentration exceeds its chart reference cutoff, but Anomaly Z ({result.anomaly_score:.2f}) "
+                f"is below the active risk elevation cutoff ({med_min:.2f}). Under conservative screening rules, "
+                f"proxy cutoffs alone do not elevate Overall Risk without Z >= {med_min:.2f} and >= 1 spatial hotspot."
+            )
+        elif (result.hotspot_count or 0) == 0:
+            risk_explanation = (
+                f"Proxy concentration exceeds its chart cutoff and Anomaly Z ({result.anomaly_score:.2f}) >= {med_min:.2f}, "
+                "but 0 spatial hotspot clusters corroborated the signal; SPEC.md §5.3 holds Overall Risk at LOW."
+            )
+
+    return {
+        "risk_score": result.risk_score,
+        "risk_level": result.risk_level,
+        "anomaly_score": result.anomaly_score,
+        "hotspot_count": result.hotspot_count,
+        "risk_rule_triggered": result.risk_rule_triggered,
+        "triggered_rules": list(result.triggered_rules),
+        "supporting_evidence": list(result.supporting_evidence),
+        "risk_explanation": risk_explanation,
+        "anomaly_z_cutoff": float(z_threshold),
+        "risk_medium_min": med_min,
+        "risk_high_min": high_min,
+    }

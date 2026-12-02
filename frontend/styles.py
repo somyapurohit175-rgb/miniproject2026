@@ -34,9 +34,8 @@ PALETTE: dict[str, str] = {
 }
 
 MANDATORY_DISCLAIMER = (
-    "Satellite-derived screening estimates for field prioritization only. "
-    "This platform does not independently confirm illegal dumping or replace "
-    "laboratory water-quality verification."
+    "Satellite-derived screening estimates for environmental monitoring and field prioritization. "
+    "These results are not laboratory-confirmed measurements or proof of illegal dumping."
 )
 
 
@@ -81,34 +80,123 @@ html, body, [data-testid="stAppViewContainer"] {
 }
 
 .main .block-container {
-    padding: 1.2rem 1.75rem 2.2rem 1.75rem !important;
+    padding: 1.25rem 1.65rem 2.2rem 1.65rem !important;
     max-width: 100% !important;
 }
 
-/* Deep Oceanic Navy Sidebar */
+@media (max-width: 768px) {
+    .main .block-container {
+        padding: 1.1rem 0.9rem 1.8rem 0.9rem !important;
+    }
+}
+
+/* Keep native Streamlit top bar clean & sidebar toggle clearly visible (click-only, no hover overlap) */
+header[data-testid="stHeader"] {
+    background: rgba(244, 247, 250, 0.92) !important;
+    backdrop-filter: blur(6px);
+    border-bottom: 1px solid #E2E8F0 !important;
+}
+
+[data-testid="stExpandSidebarButton"],
+[data-testid="stExpandSidebarButton"] button,
+button[data-testid="stExpandSidebarButton"] {
+    opacity: 1 !important;
+    visibility: visible !important;
+}
+
+[data-testid="stExpandSidebarButton"] button,
+button[data-testid="stExpandSidebarButton"] {
+    background-color: #FFFFFF !important;
+    color: #0F172A !important;
+    border: 1.5px solid #0284C7 !important;
+    border-radius: 8px !important;
+    min-width: 36px !important;
+    min-height: 36px !important;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12) !important;
+}
+
+[data-testid="stExpandSidebarButton"] button svg,
+button[data-testid="stExpandSidebarButton"] svg {
+    color: #0284C7 !important;
+    fill: #0284C7 !important;
+}
+
+[data-testid="stExpandSidebarButton"] button:hover,
+button[data-testid="stExpandSidebarButton"]:hover {
+    background-color: #E0F2FE !important;
+    border-color: #0369A1 !important;
+}
+
+/* Deep Oceanic Navy Sidebar (Native click-to-toggle; no hover-peek overlay) */
 section[data-testid="stSidebar"] {
     background-color: var(--aw-sidebar) !important;
     border-right: 1px solid #1E293B !important;
 }
 
-@media (min-width: 1280px) {
+@media (min-width: 769px) {
     section[data-testid="stSidebar"] {
-        width: 318px !important;
-        min-width: 318px !important;
-        max-width: 318px !important;
+        width: 320px !important;
+        min-width: 320px !important;
+        max-width: 320px !important;
     }
+}
+
+section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button,
+section[data-testid="stSidebar"] button[data-testid="stSidebarCollapseButton"] {
+    opacity: 1 !important;
+    visibility: visible !important;
+    background-color: #1E293B !important;
+    color: #F8FAFC !important;
+    border: 1px solid #475569 !important;
+    border-radius: 8px !important;
+    min-width: 34px !important;
+    min-height: 34px !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button svg,
+section[data-testid="stSidebar"] button[data-testid="stSidebarCollapseButton"] svg {
+    color: #F8FAFC !important;
+    fill: #F8FAFC !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button:hover,
+section[data-testid="stSidebar"] button[data-testid="stSidebarCollapseButton"]:hover {
+    background-color: #334155 !important;
+    border-color: #38BDF8 !important;
 }
 
 section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
 section[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
 section[data-testid="stSidebar"] [data-testid="stRadio"] label p,
-section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
-    color: #E2E8F0 !important;
+section[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] label {
+    color: #F1F5F9 !important;
 }
 
 section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
-    color: #94A3B8 !important;
-    font-size: 11.5px !important;
+    color: #CBD5E1 !important;
+    font-size: 12px !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stTooltipIcon"] svg {
+    color: #CBD5E1 !important;
+    fill: #CBD5E1 !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stAlert"] p,
+section[data-testid="stSidebar"] [data-testid="stAlert"] {
+    color: #0F172A !important;
+}
+
+section[data-testid="stSidebar"] button:not([data-testid="stSidebarCollapseButton"]) {
+    background-color: #1E293B !important;
+    color: #F8FAFC !important;
+    border: 1px solid #38BDF8 !important;
+    border-radius: 8px !important;
+}
+
+section[data-testid="stSidebar"] button:not([data-testid="stSidebarCollapseButton"]):hover {
+    background-color: #0284C7 !important;
+    color: #FFFFFF !important;
 }
 
 section[data-testid="stSidebar"] [data-testid="stForm"] {
@@ -161,13 +249,71 @@ section[data-testid="stSidebar"] div[data-baseweb="base-input"]:focus-within {
     box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28) !important;
 }
 
-/* Dropdown Popover Menu Contrast */
+/* Dropdown & Date Calendar Popover Contrast (explicit light surface + dark high-contrast text) */
+div[data-baseweb="popover"] > div,
 div[data-baseweb="popover"] [role="listbox"],
-div[data-baseweb="popover"] ul[data-baseweb="menu"] {
+div[data-baseweb="popover"] ul[data-baseweb="menu"],
+div[data-baseweb="calendar"],
+div[data-baseweb="datepicker"] {
     background-color: #FFFFFF !important;
+    color: #0F172A !important;
     border: 1px solid #CBD5E1 !important;
-    border-radius: 8px !important;
-    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14) !important;
+    border-radius: 10px !important;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18) !important;
+}
+
+div[data-baseweb="calendar"] *,
+div[data-baseweb="datepicker"] * {
+    color: #0F172A !important;
+}
+
+div[data-baseweb="calendar"] button {
+    background-color: transparent !important;
+    color: #0F172A !important;
+}
+
+div[data-baseweb="calendar"] button svg,
+div[data-baseweb="popover"] svg {
+    color: #0F172A !important;
+    fill: #0F172A !important;
+}
+
+div[data-baseweb="calendar"] [data-baseweb="calendar-header"] {
+    background-color: #F8FAFC !important;
+    border-bottom: 1px solid #E2E8F0 !important;
+    color: #0F172A !important;
+}
+
+div[data-baseweb="calendar"] [role="columnheader"] {
+    color: #475569 !important;
+    font-weight: 700 !important;
+}
+
+div[data-baseweb="calendar"] [role="gridcell"] {
+    color: #0F172A !important;
+    font-weight: 500 !important;
+}
+
+div[data-baseweb="calendar"] [role="gridcell"]:hover {
+    background-color: #E0F2FE !important;
+    color: #0C4A6E !important;
+    border-radius: 6px !important;
+}
+
+div[data-baseweb="calendar"] [aria-selected="true"],
+div[data-baseweb="calendar"] [aria-selected="true"] * {
+    background-color: #0284C7 !important;
+    color: #FFFFFF !important;
+    font-weight: 700 !important;
+    border-radius: 6px !important;
+}
+
+div[data-baseweb="calendar"] [aria-disabled="true"],
+div[data-baseweb="calendar"] [aria-disabled="true"] *,
+div[data-baseweb="calendar"] button:disabled,
+div[data-baseweb="calendar"] button:disabled * {
+    color: #94A3B8 !important;
+    opacity: 1 !important;
 }
 
 div[data-baseweb="popover"] [role="option"] {
@@ -208,7 +354,7 @@ section[data-testid="stSidebar"] [data-testid="stExpander"] summary svg {
 
 section[data-testid="stSidebar"] [data-testid="stSlider"] [data-testid="stTickBarMin"],
 section[data-testid="stSidebar"] [data-testid="stSlider"] [data-testid="stTickBarMax"] {
-    color: #94A3B8 !important;
+    color: #CBD5E1 !important;
     font-size: 11px !important;
 }
 
@@ -218,40 +364,7 @@ section[data-testid="stSidebar"] [data-testid="stSlider"] [data-testid="stThumbV
     font-weight: 600 !important;
 }
 
-/* Sidebar Collapse & Expand Controls */
-section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button,
-[data-testid="stExpandSidebarButton"] button,
-[data-testid="collapsedControl"] button {
-    opacity: 1 !important;
-    visibility: visible !important;
-    border-radius: 8px !important;
-    transition: background-color 140ms ease, border-color 140ms ease !important;
-}
-
-section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button {
-    color: #E2E8F0 !important;
-    background-color: #1E293B !important;
-    border: 1px solid #334155 !important;
-}
-
-section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button:hover {
-    background-color: #334155 !important;
-    border-color: #38BDF8 !important;
-}
-
-[data-testid="stExpandSidebarButton"] button,
-[data-testid="collapsedControl"] button {
-    color: #0F172A !important;
-    background-color: #FFFFFF !important;
-    border: 1px solid #CBD5E1 !important;
-    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08) !important;
-}
-
-[data-testid="stExpandSidebarButton"] button:hover,
-[data-testid="collapsedControl"] button:hover {
-    background-color: #F0F9FF !important;
-    border-color: #0284C7 !important;
-}
+/* Sidebar Collapse & Expand Controls handled by unified #aw-sidebar-toggle */
 
 /* Run Analysis Submit Button */
 section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] button,
@@ -288,6 +401,23 @@ section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] button:activ
     padding: 4px 0 14px 0;
     margin-bottom: 12px;
     border-bottom: 1px solid #1E293B;
+}
+
+.aw-selected-site-card {
+    background: #162238;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin: 6px 0 8px 0;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #E2E8F0;
+    word-break: break-word;
+}
+
+.aw-selected-site-card strong {
+    color: #F8FAFC;
+    display: block;
 }
 
 .aw-sidebar-badge {
@@ -443,6 +573,12 @@ section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] button:activ
     }
 }
 
+@media (max-width: 600px) {
+    .aw-kpi-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
 .aw-card {
     background: var(--aw-card);
     border: 1px solid var(--aw-border);
@@ -515,6 +651,7 @@ section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] button:activ
     color: var(--aw-ink-muted);
     margin-top: 6px;
     line-height: 1.35;
+    overflow-wrap: anywhere;
 }
 
 .aw-risk-tag {
@@ -526,33 +663,85 @@ section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] button:activ
     border-radius: 6px;
 }
 
-/* Modern Pill-Underline Workspace Tabs */
+/* Equal-Width Responsive Workspace Tabs */
 [data-testid="stTabs"] [role="tablist"] {
-    background: var(--aw-card);
-    border: 1px solid var(--aw-border);
-    border-radius: 10px;
-    padding: 4px 8px;
-    gap: 6px;
-    margin-bottom: 12px;
+    background: var(--aw-card) !important;
+    border: 1px solid var(--aw-border) !important;
+    border-radius: 10px !important;
+    padding: 4px 6px !important;
+    gap: 6px !important;
+    margin-bottom: 14px !important;
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    width: 100% !important;
 }
 
 [data-testid="stTabs"] button[role="tab"] {
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+    min-height: 44px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    text-align: center !important;
     font-family: var(--aw-font-sans) !important;
     font-size: 13.5px !important;
     font-weight: 600 !important;
     color: var(--aw-ink-sub) !important;
-    padding: 8px 14px !important;
+    padding: 8px 10px !important;
     border-radius: 7px !important;
+    border-bottom: 2.5px solid transparent !important;
+    transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease !important;
+}
+
+[data-testid="stTabs"] button[role="tab"] p {
+    margin: 0 !important;
+    text-align: center !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+}
+
+[data-testid="stTabs"] button[role="tab"]:hover {
+    background: #F8FAFC !important;
+    color: var(--aw-ink) !important;
+}
+
+[data-testid="stTabs"] button[role="tab"]:focus-visible {
+    outline: 2px solid var(--aw-accent) !important;
+    outline-offset: -2px !important;
 }
 
 [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
     color: var(--aw-accent) !important;
     background: #F0F9FF !important;
+    border-bottom: 2.5px solid var(--aw-accent) !important;
 }
 
 [data-testid="stTabs"] [data-baseweb="tab-highlight"] {
-    background-color: var(--aw-accent) !important;
-    height: 2px !important;
+    display: none !important;
+}
+
+@media (max-width: 900px) {
+    [data-testid="stTabs"] [role="tablist"] {
+        display: grid !important;
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        gap: 6px !important;
+    }
+    [data-testid="stTabs"] button[role="tab"] {
+        min-height: 42px !important;
+        padding: 7px 8px !important;
+    }
+    [data-testid="stTabs"] button[role="tab"] p {
+        white-space: normal !important;
+        line-height: 1.25 !important;
+    }
+}
+
+@media (max-width: 440px) {
+    [data-testid="stTabs"] button[role="tab"] {
+        font-size: 12.5px !important;
+    }
 }
 
 /* Panels, Banners, Tables */
@@ -669,9 +858,29 @@ table.aw-table td.num {
     font-variant-numeric: tabular-nums !important;
 }
 
+@keyframes awKpiReveal {
+    from {
+        opacity: 0;
+        transform: translateY(6px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.aw-card {
+    animation: awKpiReveal 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.aw-ai-card {
+    border-left: 4px solid #3D5A80 !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .aw-card, section[data-testid="stSidebar"] * {
         transition: none !important;
+        animation: none !important;
     }
     .aw-card:hover {
         transform: none !important;
@@ -685,23 +894,40 @@ def render_top_header(
     *,
     lake_name: str,
     city: str,
-    role: str,
+    site_type: str = "lake",
+    role: str = "",
+    background_source: str = "SPEC.md §3",
     latest_date: str | None,
     data_status_text: str,
     data_complete: bool,
+    model_engine: str = "",
+    cloud_cover: float | None = None,
+    water_pixels: int | None = None,
 ) -> str:
     pill_cls = "aw-pill aw-pill--ok" if data_complete else "aw-pill aw-pill--warn"
     obs_txt = escape(latest_date) if latest_date else "Data unavailable"
+    type_label = "River Stretch" if site_type == "river" else "Lake"
+    bg_html = (
+        f" &middot; Historical background ({escape(background_source)}): {escape(role)}"
+        if role
+        else ""
+    )
+    cc_txt = f"{float(cloud_cover):.1f}%" if cloud_cover is not None and math.isfinite(float(cloud_cover)) else "N/A"
+    wpx_txt = f"{int(water_pixels):,} px" if water_pixels is not None else "N/A"
+    engine_pill = f'<span class="aw-pill">Engine: {escape(model_engine)}</span>' if model_engine else ""
     return f"""
 <div class="aw-header-bar">
   <div>
-    <div class="aw-header-eyebrow">AquaWatch Sentinel &middot; Environmental Intelligence Platform</div>
+    <div class="aw-header-eyebrow">AquaWatch Sentinel &middot; {escape(type_label)} Screening Monitor</div>
     <div class="aw-header-title">{escape(lake_name)}</div>
-    <div class="aw-header-meta">{escape(city)} &middot; {escape(role)}</div>
+    <div class="aw-header-meta">{escape(city)}{bg_html}</div>
   </div>
   <div class="aw-header-pills">
     <span class="aw-pill">Site: {escape(lake_name)}</span>
     <span class="aw-pill">Latest Pass: {obs_txt}</span>
+    <span class="aw-pill">Cloud: {escape(cc_txt)}</span>
+    <span class="aw-pill">Water: {escape(wpx_txt)}</span>
+    {engine_pill}
     <span class="{pill_cls}">{escape(data_status_text)}</span>
   </div>
 </div>
@@ -748,6 +974,8 @@ def render_12_kpi_cards(
     risk_level: str | None,
     risk_score: float | None,
     risk_rule: str | None,
+    risk_explanation: str | None = None,
+    anomaly_method_note: str | None = None,
     chla_latest: float | None,
     chla_delta: float | None,
     tss_latest: float | None,
@@ -798,7 +1026,10 @@ def render_12_kpi_cards(
     r_fg, r_bg = risk_colors(risk_level)
     if risk_level:
         r_html = f'<span class="aw-risk-tag" style="color:{r_fg}; background:{r_bg};">{escape(risk_level)}</span>'
-        r_desc = f"Rule: {risk_rule or 'Deterministic engine'}"
+        if risk_explanation:
+            r_desc = f"Computed by rule engine · {risk_rule or 'SPEC.md §5.3'} (proxy cutoff alone does not elevate LOW)"
+        else:
+            r_desc = f"Computed by rule engine · {risk_rule or 'SPEC.md §5.3'}"
     else:
         r_html = _val_span("Data unavailable", PALETTE["ink_muted"])
         r_desc = "Requires processed anomaly & hotspot data"
@@ -838,7 +1069,11 @@ def render_12_kpi_cards(
     # 5. Total Anomaly Count
     anom_val = str(anomaly_count) if anomaly_count is not None else "Data unavailable"
     anom_unit = f"/ {total_passes} scenes" if anomaly_count is not None and total_passes > 0 else ""
-    anom_desc = "Exceeding active Z-score cutoff" if anomaly_count is not None else "Missing anomaly time-series"
+    anom_desc = (
+        anomaly_method_note or "Exceeding active Z-score cutoff"
+        if anomaly_count is not None
+        else "Missing anomaly time-series"
+    )
 
     # 6. High-Severity Hotspot Count
     if high_sev_hotspots is not None:

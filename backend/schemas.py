@@ -74,6 +74,9 @@ class WaterBodyItem(BaseModel):
     center_lon: float
     bbox: list[float] = Field(min_length=4, max_length=4)
     boundary: GeoJSONGeometry
+    site_type: str = "lake"
+    role: str = ""
+    pipeline_limitation: str | None = None
     latest_risk_status: LatestRiskStatus
     latest_observation: LatestObservation | None = None
 
@@ -179,6 +182,10 @@ class IncidentSummaryOut(BaseModel):
 class ReportRequest(BaseModel):
     date: str | None = None
     include_llm_summary: bool = True
+    model: str | None = None
+    anomaly_thresh: float | None = Field(default=None, ge=0.0)
+    chla_bloom: float | None = Field(default=None, ge=0.0)
+    tss_high: float | None = Field(default=None, ge=0.0)
 
 
 class ReportResponse(BaseModel):
@@ -231,4 +238,117 @@ class RefreshResponse(BaseModel):
     candidate_scenes: list[dict[str, Any]] = Field(default_factory=list)
     datasets_modified: Literal[False] = False
     message: str
+    disclaimer: str
+
+
+class EnrichedObservationRecord(BaseModel):
+    date: str
+    scene_id: str | None = None
+    cloud_cover: float | None = None
+    local_cloud_pct: float | None = None
+    water_pixel_count: int | None = None
+    open_water_pct: float | None = None
+    veg_cover_pct: float | None = None
+    NDWI_med: float | None = None
+    NDCI_med: float | None = None
+    NDTI_med: float | None = None
+    NDCI_p90: float | None = None
+    NDTI_p90: float | None = None
+    baseline_chla: float | None = None
+    baseline_tss: float | None = None
+    baseline_anomaly_score: float | None = None
+    baseline_is_anomaly: bool | None = None
+    cnn_chla: float | None = None
+    cnn_tss: float | None = None
+    cnn_anomaly_score: float | None = None
+    cnn_is_anomaly: bool | None = None
+    cnn_int8_chla: float | None = None
+    cnn_int8_tss: float | None = None
+    cnn_int8_anomaly_score: float | None = None
+    cnn_int8_is_anomaly: bool | None = None
+    anomaly_drivers: str | None = None
+    sufficient_history: bool | None = None
+    chla_est_ug_l: float | None = None
+    tss_est_mg_l: float | None = None
+    anomaly_score: float | None = None
+    is_anomaly: bool = False
+    anomaly_method: str
+    proxy_source: str
+    risk_score: float = Field(ge=0.0, le=100.0)
+    risk_level: RiskLevel
+    risk_rule_triggered: str
+    triggered_rules: list[str] = Field(default_factory=list)
+    supporting_evidence: list[str] = Field(default_factory=list)
+    risk_explanation: str | None = None
+    hotspot_count: int | None = None
+    hotspots: list[SpatialHotspot] = Field(default_factory=list)
+
+
+class ObservationsResponse(BaseModel):
+    water_body_id: str
+    lake_name: str
+    model_engine: str
+    available_models: list[str]
+    archive_min_date: str | None = None
+    archive_max_date: str | None = None
+    total_archive_count: int = Field(ge=0)
+    count: int = Field(ge=0)
+    records: list[EnrichedObservationRecord]
+    disclaimer: str
+
+
+class PatchLayerResponse(BaseModel):
+    lake_id: str
+    date: str
+    layer: Literal["NDWI", "NDCI", "NDTI"]
+    bounds: list[float] = Field(min_length=4, max_length=4)
+    vmin: float
+    vmax: float
+    grid: list[list[float | None]]
+    water_mask: list[list[bool]]
+    disclaimer: str
+
+
+class GloriaSummaryResponse(BaseModel):
+    available: bool
+    source: str | None = None
+    total_rows: int = Field(ge=0)
+    valid_chla_count: int = Field(ge=0)
+    valid_tss_count: int = Field(ge=0)
+    total_sentinel_scenes: int = Field(ge=0)
+    total_sites: int = Field(ge=0)
+    scatter_rows: list[dict[str, Any]] = Field(default_factory=list)
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list)
+    disclaimer: str
+
+
+class ArtifactInventoryItem(BaseModel):
+    name: str
+    rel_path: str
+    exists: bool
+    size_kb: float
+
+
+class EvaluationArtifactsResponse(BaseModel):
+    metrics_comparison: dict[str, Any] | None = None
+    baseline_metrics: dict[str, Any] | None = None
+    cnn_lstm_metrics: dict[str, Any] | None = None
+    onnx_benchmark: dict[str, Any] | None = None
+    artifact_inventory: list[ArtifactInventoryItem] = Field(default_factory=list)
+    disclaimer: str
+
+
+class FetchLatestResponse(BaseModel):
+    updated: bool
+    status: str
+    latest_local_date: str
+    message: str
+    obscured_date: str | None = None
+    obscured_cloud_pct: float | None = None
+    record: dict[str, Any] | None = None
+    hotspots: list[SpatialHotspot] = Field(default_factory=list)
+    patch_frame: list[list[list[float]]] | None = None
+    patch_bounds: list[float] | None = None
+    patch_channels: list[str] = Field(default_factory=list)
+    datasets_modified: Literal[False] = False
     disclaimer: str

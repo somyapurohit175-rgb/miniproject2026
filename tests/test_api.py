@@ -295,3 +295,106 @@ def test_missing_and_malformed_data_and_model_failure_degraded(tmp_path: Path) -
         assert client.get("/api/metrics").status_code == 503
         assert client.get("/api/water-bodies").status_code == 503
         assert client.get("/api/timeseries/bellandur").status_code == 503
+
+
+def test_observations_patch_gloria_evaluation_for_all_water_bodies(monkeypatch) -> None:
+    monkeypatch.delenv("OLLAMA_URL", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    app = create_app()
+    with TestClient(app) as client:
+        for lake_id in ("bellandur", "hussain_sagar", "yamuna_okhla", "sukhna"):
+            # Baseline, FP32, and INT8 observations all serve real data
+            for model_name in (
+                "CNN-LSTM (ONNX FP32)",
+                "CNN-LSTM (ONNX INT8)",
+                "Baseline (RF + MAD Z-Score)",
+            ):
+                obs = client.get(
+                    f"/api/water-bodies/{lake_id}/observations",
+                    params={"model": model_name},
+                )
+                assert obs.status_code == 200
+                ob = obs.json()
+                assert ob["water_body_id"] == lake_id
+                assert ob["total_archive_count"] == 32
+                assert ob["count"] == 32
+                assert model_name in ob["available_models"]
+                assert ob["records"][-1]["risk_level"] in ("LOW", "MEDIUM", "HIGH")
+
+            # Date filtering changes record count
+            filt = client.get(
+                f"/api/water-bodies/{lake_id}/observations",
+                params={"start_date": "2026-01-01", "end_date": "2026-12-31"},
+            )
+            assert filt.status_code == 200
+            fb = filt.json()
+            assert 0 < fb["count"] < 32
+            assert all("2026-01-01" <= r["date"] <= "2026-12-31" for r in fb["records"])
+
+            # Patch layers load for NDWI, NDCI, NDTI
+            latest_dt = fb["records"][-1]["date"]
+            for layer in ("NDWI", "NDCI", "NDTI"):
+                patch_resp = client.get(
+                    f"/api/water-bodies/{lake_id}/patch-layer",
+                    params={"date": latest_dt, "layer": layer},
+                )
+                assert patch_resp.status_code == 200
+                pb = patch_resp.json()
+                assert pb["lake_id"] == lake_id
+                assert pb["layer"] == layer
+                assert len(pb["grid"]) == 64
+                assert len(pb["grid"][0]) == 64
+                assert len(pb["water_mask"]) == 64
+
+            # Report endpoint with model override works deterministically
+            rep = client.post(
+                f"/api/report/{lake_id}",
+                json={
+                    "date": latest_dt,
+                    "include_llm_summary": False,
+                    "model": "Baseline (RF + MAD Z-Score)",
+                    "anomaly_thresh": 2.0,
+                },
+            )
+            assert rep.status_code == 200
+            rb = rep.json()
+            assert rb["lake_id"] == lake_id
+            assert rb["observation_date"] == latest_dt
+            assert rb["incident_summary"]["risk_level"] == rb["risk_assessment"]["risk_level"]
+
+        # GLORIA & Evaluation endpoints
+        gl = client.get("/api/gloria")
+        assert gl.status_code == 200
+        gb = gl.json()
+        assert gb["available"] is True
+        assert gb["total_rows"] == 5008
+        assert gb["total_sentinel_scenes"] == 128
+        assert gb["total_sites"] == 4
+        assert len(gb["scatter_rows"]) > 0
+        assert len(gb["sample_rows"]) == 200
+
+        ev = client.get("/api/evaluation")
+        assert ev.status_code == 200
+        eb = ev.json()
+        assert eb["metrics_comparison"] is not None
+        assert len(eb["artifact_inventory"]) > 0
+
+
+def test_fetch_latest_endpoint_handles_cloudy_and_timeout(monkeypatch) -> None:
+    import pystac_client
+
+    app = create_app()
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            pystac_client.Client,
+            "open",
+            lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("Simulated STAC timeout")),
+        )
+        r_net = client.post("/api/water-bodies/bellandur/fetch-latest")
+        assert r_net.status_code == 200
+        b_net = r_net.json()
+        assert b_net["updated"] is False
+        assert b_net["status"] == "unavailable"
+        assert b_net["datasets_modified"] is False

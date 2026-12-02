@@ -15,8 +15,8 @@ A satellite water-quality screening and anomaly-detection pipeline combining in-
 | **Day 1:** GLORIA EDA & Sentinel-2 L2A Ingestion | **Completed** | Cleaned GLORIA dataset (`5,008` rows), `4` lake GeoJSON boundaries, `128` Sentinel-2 scenes (`32`/lake), `(32, 9, 64, 64)` NPZ patch archives (`ml/01`, `ml/02`) |
 | **Day 2:** Baseline RF, Anomaly Detector, Hotspots & Risk Engine | **Completed** | GLORIA RF models (`Chla`, `TSS`), trailing robust Z-score anomalies (`128` rows), semi-synthetic benchmark (`n=64`), `170` spatial hotspot clusters, deterministic `backend/risk_engine.py` (`8/8` unit tests passing) |
 | **Day 3:** CNN-LSTM Training, ONNX Export, INT8 & Benchmarking | **Completed** | Trained `WaterCNNLSTM` (`cnn_lstm_best.pt`), exported/validated `cnn_lstm_fp32.onnx` & `cnn_lstm_int8.onnx`, CPU benchmarked, generated validation residual stats & `sentinel_final_predictions.csv` |
-| **Day 4:** FastAPI REST API (`backend/main.py`) & LLM Summary | **Planned (Scaffold)** | API contract and risk engine are finalized in `SPEC.md`; `backend/main.py` is currently an empty scaffold |
-| **Day 4:** Streamlit Geospatial Dashboard (`frontend/app.py`) | **Planned (Scaffold)** | Dependencies defined in `frontend/requirements.txt`; `frontend/app.py` is currently an empty scaffold |
+| **Day 4:** FastAPI REST API (`backend/main.py`) & LLM Summary | **Completed** | FastAPI server (`backend/main.py`, `routers/water_bodies.py`, `services/data_loader.py`, `services/inference.py`, `services/sentinel_fetch.py`) serving `SPEC.md` Section 8 + ONNX FP32/INT8, patches, GLORIA & guardrailed `shared/llm_summary.py` |
+| **Day 4:** Streamlit Geospatial Dashboard (`frontend/app.py`) | **Completed** | Interactive Streamlit + Folium + Plotly dashboard connected via HTTP (`frontend/api_client.py`) to the FastAPI backend across all 4 water bodies |
 
 ---
 
@@ -44,19 +44,21 @@ Sentinel-2 L2A STAC (4 lakes × 32 dates) ──► Scene Indices + 64×64×9 NP
                                           WaterCNNLSTM (4-frame window)         Conservative Risk Engine
                                           ──► ONNX FP32 / INT8 + Residuals      (backend/risk_engine.py)
                                                         │                                │
-                                                        └──────────► Day 4 Planned: FastAPI + Streamlit ◄──┘
+                                                        └──────► FastAPI (backend/) ◄────┘
+                                                                        │ (HTTP JSON)
+                                                                        ▼
+                                                                 Streamlit UI (frontend/)
 ```
 
-- **Completed:**
+- **Completed End-to-End:**
   - Leakage-resistant GLORIA preprocessing (`scratch/preprocess_gloria.py`, `ml/01_gloria_eda.ipynb`).
   - Cloud-screened (`local_cloud_pct < 15%`), polygon-eroded Sentinel-2 extraction (`ml/02_sentinel_fetch.ipynb`).
   - `GroupKFold`-selected Random Forest models (`ml/03_baseline_models.ipynb`).
   - Trailing robust MAD temporal anomaly scoring, semi-synthetic plume benchmark (`n=64`), and `>= 3`-pixel spatial hotspot extraction (`ml/03b_anomaly_hotspots.ipynb`).
   - Compact `WaterCNNLSTM` training, chronological evaluation, ONNX FP32/INT8 export, CPU latency benchmarking, and final prediction CSV generation (`ml/04_cnn_lstm_colab.ipynb`).
-  - Deterministic rule-based `Risk Engine` with missing-data guards (`backend/risk_engine.py`, `backend/test_risk_engine.py`).
-- **Planned:**
-  - Serving `GET /api/water-bodies`, `GET /api/timeseries/{lake_id}`, `GET /api/hotspots/{lake_id}`, and `POST /api/report/{lake_id}` in `backend/main.py` (with optional LLM incident formatting).
-  - Interactive map and time-series dashboard in `frontend/app.py`.
+  - Deterministic rule-based `Risk Engine` with missing-data guards (`backend/risk_engine.py`, `shared/risk_engine.py`).
+  - CPU-only FastAPI backend (`backend/main.py`, `backend/routers/water_bodies.py`, `backend/services/`) loading datasets, GeoJSON boundaries, NPZ patches, RF pickles, and ONNX FP32/INT8 sessions once at startup, with guardrailed 3-tier incident summarization (`shared/llm_summary.py`).
+  - Connected Streamlit + Folium + Plotly dashboard (`frontend/app.py`, `frontend/api_client.py`) driving KPI cards, interactive maps, spectral overlays, time-series charts, incident reports, live STAC sync, and CSV/PDF exports from the FastAPI backend.
 
 ---
 
@@ -90,16 +92,39 @@ Sentinel-2 L2A STAC (4 lakes × 32 dates) ──► Scene Indices + 64×64×9 NP
 ```text
 miniproject/
 ├── SPEC.md                               # Technical specification & API/data contracts
-├── README.md                             # Project overview & setup guide
+├── README.md                             # Project overview, structure & setup guide
+├── Dockerfile                            # CPU-only FastAPI container image
+├── .dockerignore
+├── .env.example                          # Documented environment variable template
+├── .streamlit/config.toml                # Root Streamlit theme configuration
 ├── requirements.txt                      # Composite requirements (backend, frontend, ml)
 ├── backend/
-│   ├── main.py                           # [Planned] FastAPI server scaffold (currently empty)
-│   ├── risk_engine.py                    # [Completed] Deterministic conservative Risk Engine
-│   ├── test_risk_engine.py               # [Completed] Risk Engine unit tests & 128-row check
+│   ├── main.py                           # FastAPI server entrypoint & /api/health
+│   ├── schemas.py                        # Pydantic v2 request/response contracts
+│   ├── risk_engine.py                    # Deterministic conservative Risk Engine
+│   ├── cnn_lstm_norm_stats.json          # Train-split channel & target normalization stats
+│   ├── routers/
+│   │   └── water_bodies.py               # REST endpoints (SPEC 8.1-8.4 + observations/patches/GLORIA)
+│   ├── services/
+│   │   ├── data_loader.py                # Startup dataset/GeoJSON/NPZ/GLORIA loader & cache
+│   │   ├── inference.py                  # CPU-only ONNX Runtime + RF inference service
+│   │   └── sentinel_fetch.py             # On-demand Planetary Computer Sentinel-2 L2A processor
+│   ├── test_risk_engine.py               # Risk Engine unit tests & 128-row calibration check
 │   ├── requirements.txt
 │   └── README.md
+├── shared/
+│   ├── risk_engine.py                    # Shared RiskConfig & calculate_risk wrapper
+│   └── llm_summary.py                    # Guardrailed 3-tier incident summary (Ollama/Groq/Gemini/Fallback)
 ├── frontend/
-│   ├── app.py                            # [Planned] Streamlit + Folium app (currently empty)
+│   ├── .streamlit/config.toml            # Frontend-local Streamlit theme configuration
+│   ├── app.py                            # Connected Streamlit + Folium + Plotly dashboard
+│   ├── api_client.py                     # HTTP client connecting UI strictly to FastAPI backend
+│   ├── charts.py                         # Plotly trend, benchmark & GLORIA visualizations
+│   ├── data_loader.py                    # Search, overlay normalization & frame extraction helpers
+│   ├── exports.py                        # Filtered UTF-8 CSV & A4 PDF inspection report exporters
+│   ├── map_view.py                       # Folium interactive map with boundaries, rasters & hotspots
+│   ├── risk_logic.py                     # Client-side risk/report formatting & Pydantic validation
+│   ├── styles.py                         # AquaWatch theme CSS, header & 12 KPI card builders
 │   ├── requirements.txt
 │   └── README.md
 ├── ml/
@@ -128,7 +153,13 @@ miniproject/
 ├── docs/
 │   ├── README.md
 │   └── figures/                          # 15 generated evaluation, verification & loss plots
-└── scratch/                              # Preprocessing & notebook helper scripts
+├── scratch/
+│   └── preprocess_gloria.py              # Reproducible GLORIA preprocessing script
+└── tests/
+    ├── test_api.py                       # FastAPI endpoint & ModelInferenceService tests
+    ├── test_frontend.py                  # Frontend AppTest + connected backend integration tests
+    ├── test_llm_summary.py               # LLM guardrail & 3-tier fallback tests
+    └── test_risk_engine.py               # Shared Risk Engine tests
 ```
 
 ---
@@ -172,8 +203,43 @@ Launch Jupyter inside `.venv` (`jupyter notebook`) and open notebooks in order:
 4. `ml/03b_anomaly_hotspots.ipynb` — computes trailing MAD anomaly scores, semi-synthetic benchmark, and spatial hotspots.
 5. `ml/04_cnn_lstm_colab.ipynb` — trains/evaluates `WaterCNNLSTM` on `data/processed/sentinel_patches/*.npz`, exports ONNX FP32 & INT8 models, runs CPU benchmarks, and exports `data/processed/sentinel_final_predictions.csv`. *(Colab fallback automatically mounts Google Drive if `SPEC.md` is not in the working directory.)*
 
-### 3. Backend & Frontend Apps (Pending Day 4)
-`backend/main.py` and `frontend/app.py` are empty scaffolds; `uvicorn` and `streamlit` entrypoints will become runnable once Day 4 integration is implemented.
+### 3. Run the Integrated Backend & Frontend Locally
+
+Open two terminals in the repository root with `.venv` activated:
+
+**Terminal 1 — FastAPI Backend (`http://127.0.0.1:8000`):**
+```bash
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+Health check: `http://127.0.0.1:8000/api/health` · OpenAPI docs: `http://127.0.0.1:8000/docs`
+
+**Terminal 2 — Streamlit Dashboard (`http://localhost:8501`):**
+```bash
+# PowerShell (optional if using non-default backend port):
+# $env:AQUAWATCH_API_URL = "http://127.0.0.1:8000"
+streamlit run frontend/app.py --server.port 8501
+```
+
+**Optional Environment Variables (`.env`):**
+- `AQUAWATCH_API_URL`: FastAPI base URL used by `frontend/api_client.py` (default: `http://127.0.0.1:8000`).
+- `OLLAMA_URL` / `OLLAMA_MODEL`: Optional local Ollama endpoint for guardrailed incident summaries.
+- `GROQ_API_KEY` / `GEMINI_API_KEY`: Optional cloud LLM fallback keys (when unset or unreachable, deterministic template summaries are generated).
+
+### 4. Run Full Automated Test Suite
+```bash
+pytest -v
+```
+
+### 5. Deploy the FastAPI Backend on Render
+Create a **Web Service** on Render connected to this repository:
+- **Branch:** `integration`
+- **Runtime:** Python `3.11` (set `PYTHON_VERSION=3.11.0` if needed)
+- **Root Directory:** *(leave empty — repository root)*
+- **Build Command:** `pip install -r backend/requirements.txt`
+- **Start Command:** `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
+- **Health Check Path:** `/api/health`
+- **Environment Variables:** Configure any optional LLM keys listed in `.env.example` (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OLLAMA_URL`). When unset, the backend uses deterministic fallback summaries.
+- **Docker Option:** Alternatively deploy with Render's Docker runtime using the root `Dockerfile`.
 
 ---
 
@@ -220,9 +286,8 @@ Measured on CPU (Windows 10, `Intel64 Family 6 Model 170 Stepping 4`, PyTorch `2
 - **Small & Irregular Time Series:** Only `112` temporal sequences (`60` train, `20` val, `32` test) exist across `2`–`185` day monsoon cloud gaps, limiting deep spatio-temporal generalization and fixed-step LSTM assumptions.
 - **Channel / Summary Differences:** `64x64` NPZ patches store `B8A` (omitting `B07`/`B08`), and `sentinel_final_predictions.csv` maps `ndwi_mean`/`ndci_mean`/`ndti_mean` to native-10m robust scene medians (`NDWI_med`, `NDCI_med`, `NDTI_med`).
 - **Screening Thresholds:** `RiskThresholds` (`2.5` / `4.5`) are uncalibrated demo screening rules, and `enable_cnn_lstm_rule` is `False` by default.
-- **Pending Apps:** `backend/main.py` and `frontend/app.py` are not yet implemented.
+- **Live STAC Fetching Dependencies:** On-demand live Sentinel-2 L2A scene processing (`POST /api/water-bodies/{id}/fetch-latest`) requires network access to Microsoft Planetary Computer plus `rasterio`, `planetary-computer`, and `scipy` installed.
 
-### Planned Next Steps
-1. Implement `backend/main.py` FastAPI endpoints per `SPEC.md` Section 8, integrating `models/cnn_lstm_fp32.onnx` and `backend/risk_engine.py`.
-2. Build `frontend/app.py` Streamlit + Folium dashboard for interactive lake boundary maps, hotspot inspection, time-series plots, and screening reports.
-3. Acquire field validation matchups for Indian lakes and incorporate time-gap embeddings (`delta_t`) into future spatio-temporal models.
+### Next Steps
+1. Acquire field validation matchups for Indian lakes and incorporate time-gap embeddings (`delta_t`) into future spatio-temporal models.
+2. Calibrate operational screening thresholds against regional laboratory monitoring campaigns.
