@@ -513,3 +513,80 @@ def test_api_client_cold_start_timeout_retries_and_error_messages(
         api_client.fetch_health("https://aquawatch-api-7pw1.onrender.com")
     assert conn_err_calls == 1
     api_client.fetch_water_bodies.clear()
+
+
+def test_apptest_no_duplicate_calls_and_interactive_filters_and_pinning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OLLAMA_URL", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("AQUAWATCH_API_URL", "http://testserver")
+
+    api_client.fetch_water_bodies.clear()
+    api_client.fetch_observations.clear()
+    api_client.fetch_hotspots.clear()
+    api_client.fetch_patch_layer.clear()
+    api_client.fetch_evaluation.clear()
+    api_client.fetch_gloria.clear()
+
+    app = create_app()
+    with TestClient(app) as client:
+        recorded: list[tuple[str, str]] = []
+
+        def _route_httpx(method: str, url: str, **kwargs):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            recorded.append((method, path))
+            return client.request(
+                method,
+                path,
+                params=kwargs.get("params"),
+                json=kwargs.get("json"),
+            )
+
+        monkeypatch.setattr(httpx, "request", _route_httpx)
+
+        at = AppTest.from_file(str(APP_PATH), default_timeout=25).run()
+        assert not at.exception
+        assert not at.error
+
+        # Initial load should call /observations once (shared cache) and skip redundant /hotspots
+        obs_calls = [p for _, p in recorded if p == "/api/water-bodies/bellandur/observations"]
+        hs_calls = [p for _, p in recorded if p.startswith("/api/hotspots/")]
+        assert len(obs_calls) == 1
+        assert len(hs_calls) == 0
+
+        # Date preset click should trigger 0 HTTP requests (local date slicing of cached archive)
+        recorded.clear()
+        at.button(key="preset_last_30_days").click().run()
+        assert not at.exception
+        assert recorded == []
+
+        # Manual custom date input updates date_preset immediately in the same rerun
+        at.date_input(key="date_range").set_value((date(2026, 1, 1), date(2026, 6, 1))).run()
+        assert not at.exception
+        assert at.session_state["date_preset"] == "Custom"
+
+        # Reset back to full range and test risk filter consistency + hotspot pin/unpin
+        at.button(key="btn_reset_filters").click().run()
+        assert not at.exception
+        at.segmented_control(key="sb_risk_filter").set_value("LOW").run()
+        assert not at.exception
+        filter_strip = "\n".join(m.value for m in at.markdown)
+        assert "0 hotspot(s) (1 HIGH)" not in filter_strip
+
+        # Pin and clear hotspot pin on bellandur (which has 3 hotspots on 2026-11-23)
+        at.segmented_control(key="sb_risk_filter").set_value("All").run()
+        pin_btns = [b for b in at.button if (b.key or "").startswith("inspect_hs_bellandur_")]
+        assert len(pin_btns) > 0
+        pin_btns[0].click().run()
+        assert not at.exception
+        assert at.session_state["selected_hotspot_id"] is not None
+        at.button(key="clear_hs_bellandur").click().run()
+        assert not at.exception
+        assert at.session_state["selected_hotspot_id"] is None
+
+        # Model evaluation tab populates all 3 models (including CNN-LSTM INT8)
+        at.segmented_control(key="main_nav").set_value("eval").run()
+        assert not at.exception
+        assert not at.error

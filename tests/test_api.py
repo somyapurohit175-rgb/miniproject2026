@@ -398,3 +398,65 @@ def test_fetch_latest_endpoint_handles_cloudy_and_timeout(monkeypatch) -> None:
         assert b_net["updated"] is False
         assert b_net["status"] == "unavailable"
         assert b_net["datasets_modified"] is False
+
+
+def test_observations_include_all_models_flag_and_report_regenerate_cache(monkeypatch) -> None:
+    monkeypatch.delenv("OLLAMA_URL", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    app = create_app()
+    with TestClient(app) as client:
+        # include_all_models=false skips cold INT8 inference while returning valid FP32 + hotspots
+        fast_obs = client.get(
+            "/api/water-bodies/sukhna/observations",
+            params={"model": "CNN-LSTM (ONNX FP32)", "include_all_models": "false"},
+        )
+        assert fast_obs.status_code == 200
+        fb = fast_obs.json()
+        assert fb["hotspots_available"] is True
+        assert fb["count"] == 32
+        assert fb["records"][-1]["chla_est_ug_l"] is not None
+
+        # include_all_models=true populates INT8 comparison fields too
+        full_obs = client.get(
+            "/api/water-bodies/sukhna/observations",
+            params={"model": "CNN-LSTM (ONNX FP32)", "include_all_models": "true"},
+        )
+        assert full_obs.status_code == 200
+        assert full_obs.json()["records"][-1]["cnn_int8_chla"] is not None
+
+        # Report summary cache respects model/thresholds and regenerate=true
+        calls = 0
+        from shared import llm_summary
+        orig_gen = llm_summary.generate_incident_summary
+
+        def counted_gen(**kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_gen(**kwargs)
+
+        monkeypatch.setattr("backend.routers.water_bodies.generate_incident_summary", counted_gen)
+
+        payload = {
+            "date": "2026-11-23",
+            "include_llm_summary": True,
+            "model": "CNN-LSTM (ONNX FP32)",
+            "anomaly_thresh": 2.0,
+            "chla_bloom": 30.0,
+            "tss_high": 50.0,
+            "regenerate": False,
+        }
+        r1 = client.post("/api/report/bellandur", json=payload)
+        assert r1.status_code == 200
+        assert calls == 1
+
+        # Second identical request hits backend summary cache
+        r2 = client.post("/api/report/bellandur", json=payload)
+        assert r2.status_code == 200
+        assert calls == 1
+
+        # regenerate=true bypasses cache
+        r3 = client.post("/api/report/bellandur", json={**payload, "regenerate": True})
+        assert r3.status_code == 200
+        assert calls == 2

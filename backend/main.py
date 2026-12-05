@@ -8,6 +8,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from backend.routers.water_bodies import router as water_bodies_router
 from backend.schemas import HealthResponse
@@ -56,6 +57,7 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
 
     app.include_router(water_bodies_router, prefix="/api")
 
@@ -68,20 +70,7 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         models_ready = bool(inference is not None and inference.is_ready())
         data_ready = bool(loader is not None and loader.is_ready())
         overall_status = "ok" if (models_ready and data_ready) else "degraded"
-        water_bodies_loaded = 0
-        if loader is not None:
-            for meta in loader.get_all_water_bodies():
-                has_boundary = meta.lake_id in loader.boundaries
-                has_anom = (
-                    loader.anomalies_df is not None
-                    and not loader.anomalies_df[loader.anomalies_df["lake_id"] == meta.lake_id].empty
-                )
-                has_pred = (
-                    loader.predictions_df is not None
-                    and not loader.predictions_df[loader.predictions_df["water_body_id"] == meta.lake_id].empty
-                )
-                if has_boundary and has_anom and has_pred:
-                    water_bodies_loaded += 1
+        water_bodies_loaded = loader.get_water_bodies_loaded_count() if loader is not None else 0
 
         return HealthResponse(
             status=overall_status,

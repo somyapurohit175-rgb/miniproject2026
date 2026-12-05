@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -18,6 +19,24 @@ DEFAULT_API_URL = "http://127.0.0.1:8000"
 DEFAULT_COLD_START_TIMEOUT = 60.0
 DEFAULT_MAX_TIMEOUT_RETRIES = 2
 _LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "testserver"})
+
+_CLIENT_LOCK = threading.Lock()
+_SHARED_CLIENT: httpx.Client | None = None
+
+
+def _is_unpatched_httpx_request() -> bool:
+    return getattr(httpx.request, "__module__", "").startswith("httpx")
+
+
+def _get_pooled_client() -> httpx.Client:
+    global _SHARED_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            _SHARED_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                follow_redirects=True,
+            )
+        return _SHARED_CLIENT
 
 
 class BackendAPIError(RuntimeError):
@@ -87,15 +106,25 @@ def _request_json(
 
     resp: httpx.Response | None = None
     last_timeout_exc: Exception | None = None
+    use_pooled = _is_unpatched_httpx_request()
     for attempt in range(retries_allowed + 1):
         try:
-            resp = httpx.request(
-                method,
-                url,
-                params=clean_params,
-                json=json_body,
-                timeout=eff_timeout,
-            )
+            if use_pooled:
+                resp = _get_pooled_client().request(
+                    method,
+                    url,
+                    params=clean_params,
+                    json=json_body,
+                    timeout=eff_timeout,
+                )
+            else:
+                resp = httpx.request(
+                    method,
+                    url,
+                    params=clean_params,
+                    json=json_body,
+                    timeout=eff_timeout,
+                )
             last_timeout_exc = None
             break
         except (httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
@@ -142,7 +171,7 @@ def fetch_health(base_url: str, timeout: float = DEFAULT_COLD_START_TIMEOUT) -> 
     )
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
 def fetch_water_bodies(
     base_url: str,
     timeout: float = DEFAULT_COLD_START_TIMEOUT,
@@ -165,7 +194,7 @@ def fetch_water_bodies(
     return registry, str(payload.get("disclaimer") or "")
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=64, show_spinner=False)
 def fetch_observations(
     base_url: str,
     lake_id: str,
@@ -176,6 +205,7 @@ def fetch_observations(
     z_thresh: float = 2.0,
     chla_thresh: float = 30.0,
     tss_thresh: float = 50.0,
+    include_all_models: bool = True,
 ) -> dict[str, Any]:
     return _request_json(
         "GET",
@@ -188,12 +218,13 @@ def fetch_observations(
             "z_thresh": z_thresh,
             "chla_thresh": chla_thresh,
             "tss_thresh": tss_thresh,
+            "include_all_models": include_all_models,
         },
         timeout=DEFAULT_COLD_START_TIMEOUT,
     )
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
 def fetch_hotspots(base_url: str, lake_id: str, date: str | None = None) -> dict[str, Any]:
     return _request_json(
         "GET",
@@ -203,7 +234,7 @@ def fetch_hotspots(base_url: str, lake_id: str, date: str | None = None) -> dict
     )
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
 def fetch_patch_layer(
     base_url: str,
     lake_id: str,
@@ -241,6 +272,7 @@ def post_report(
     anomaly_thresh: float | None = None,
     chla_bloom: float | None = None,
     tss_high: float | None = None,
+    regenerate: bool = False,
     latest_row: dict[str, Any] | None = None,
     site_type: str = "lake",
 ) -> dict[str, Any]:
@@ -255,8 +287,10 @@ def post_report(
             "anomaly_thresh": anomaly_thresh,
             "chla_bloom": chla_bloom,
             "tss_high": tss_high,
+            "regenerate": regenerate,
         },
-        timeout=30.0,
+        timeout=20.0,
+        max_retries=1,
     )
     ra = raw["risk_assessment"]
     inc = raw["incident_summary"]
@@ -301,12 +335,12 @@ def post_report(
     return validated.model_dump()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
 def fetch_evaluation(base_url: str) -> dict[str, Any]:
     return _request_json("GET", "/api/evaluation", base_url=base_url)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=4, show_spinner=False)
 def fetch_gloria(base_url: str) -> dict[str, Any]:
     raw = _request_json("GET", "/api/gloria", base_url=base_url, timeout=30.0)
     scatter_df = pd.DataFrame(raw.get("scatter_rows") or [])
@@ -323,7 +357,8 @@ def post_refresh_availability(base_url: str, lake_id: str) -> dict[str, Any]:
         "POST",
         f"/api/water-bodies/{lake_id}/refresh",
         base_url=base_url,
-        timeout=25.0,
+        timeout=15.0,
+        max_retries=0,
     )
 
 
@@ -332,7 +367,8 @@ def post_fetch_latest_scene(base_url: str, lake_id: str) -> dict[str, Any]:
         "POST",
         f"/api/water-bodies/{lake_id}/fetch-latest",
         base_url=base_url,
-        timeout=60.0,
+        timeout=45.0,
+        max_retries=0,
     )
     if res.get("patch_frame") is not None:
         res["patch_frame"] = np.asarray(res["patch_frame"], dtype=np.float32)

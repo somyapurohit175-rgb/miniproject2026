@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date as dt_date, datetime, timedelta
 import math
+import time
 from typing import Any, Callable
 
 from matplotlib.path import Path as MplPath
@@ -261,6 +263,7 @@ def fetch_and_process_latest_scene(
     max_tile_cloud_pct: float = 30.0,
     max_local_cloud_pct: float = 15.0,
     stac_timeout_seconds: int = 12,
+    max_wall_seconds: float = 35.0,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Query Planetary Computer, download & screen bands, run RF + ONNX inference.
@@ -372,84 +375,101 @@ def fetch_and_process_latest_scene(
     hist_patches = patch_archive.get("patches") if patch_archive else None
     target_bounds = list(patch_archive.get("bounds") or bbox) if patch_archive else list(bbox)
 
+    deadline = time.monotonic() + max(5.0, float(max_wall_seconds))
     rejected_reasons: list[str] = []
+    gdal_env_opts = {
+        "GDAL_HTTP_TIMEOUT": "12",
+        "GDAL_HTTP_CONNECTTIMEOUT": "6",
+        "GDAL_HTTP_MAX_RETRY": "1",
+        "GDAL_HTTP_RETRY_DELAY": "1",
+        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+    }
+
     for cand in clear_candidates[:5]:
+        if time.monotonic() >= deadline:
+            rejected_reasons.append("time budget exceeded while reading remote Sentinel-2 bands")
+            break
         cand_date = cand.datetime.date().isoformat() if cand.datetime else ""
         tile_cloud = float(cand.properties.get("eo:cloud_cover", 0.0))
         _step(f"Screening SCL cloud mask for {cand_date} (tile cloud {tile_cloud:.1f}%)...")
 
         try:
-            with rasterio.open(cand.assets["B03"].href) as ref_src:
-                proj_bb = transform_bounds("EPSG:4326", ref_src.crs, *target_bounds)
-                raw_win = from_bounds(*proj_bb, transform=ref_src.transform)
-                col_s, row_s = int(np.floor(raw_win.col_off)), int(np.floor(raw_win.row_off))
-                col_e = int(np.ceil(raw_win.col_off + raw_win.width))
-                row_e = int(np.ceil(raw_win.row_off + raw_win.height))
-                aligned_win = Window(col_s, row_s, max(1, col_e - col_s), max(1, row_e - row_s))
-                ref_transform = ref_src.window_transform(aligned_win)
-                ref_crs = ref_src.crs
-                target_shape = (int(aligned_win.height), int(aligned_win.width))
-                b03_raw = ref_src.read(1, window=aligned_win, boundless=True, fill_value=0)
-                b03 = np.where(b03_raw > 0, b03_raw.astype(np.float32) / 10000.0, np.nan)
+            with rasterio.Env(**gdal_env_opts):
+                with rasterio.open(cand.assets["B03"].href) as ref_src:
+                    proj_bb = transform_bounds("EPSG:4326", ref_src.crs, *target_bounds)
+                    raw_win = from_bounds(*proj_bb, transform=ref_src.transform)
+                    col_s, row_s = int(np.floor(raw_win.col_off)), int(np.floor(raw_win.row_off))
+                    col_e = int(np.ceil(raw_win.col_off + raw_win.width))
+                    row_e = int(np.ceil(raw_win.row_off + raw_win.height))
+                    aligned_win = Window(col_s, row_s, max(1, col_e - col_s), max(1, row_e - row_s))
+                    ref_transform = ref_src.window_transform(aligned_win)
+                    ref_crs = ref_src.crs
+                    target_shape = (int(aligned_win.height), int(aligned_win.width))
+                    b03_raw = ref_src.read(1, window=aligned_win, boundless=True, fill_value=0)
+                    b03 = np.where(b03_raw > 0, b03_raw.astype(np.float32) / 10000.0, np.nan)
 
-            proj_geom = transform_geom("EPSG:4326", ref_crs, primary_geom)
-            in_poly = rasterize(
-                [(proj_geom, 1)],
-                out_shape=target_shape,
-                transform=ref_transform,
-                fill=0,
-                dtype=np.uint8,
-            ).astype(bool)
+                proj_geom = transform_geom("EPSG:4326", ref_crs, primary_geom)
+                in_poly = rasterize(
+                    [(proj_geom, 1)],
+                    out_shape=target_shape,
+                    transform=ref_transform,
+                    fill=0,
+                    dtype=np.uint8,
+                ).astype(bool)
 
-            if int(in_poly.sum()) == 0:
-                rejected_reasons.append(f"{cand_date}: lake polygon outside tile")
-                continue
-
-            scl = np.zeros(target_shape, dtype=np.uint8)
-            with rasterio.open(cand.assets["SCL"].href) as scl_src:
-                reproject(
-                    source=rasterio.band(scl_src, 1),
-                    destination=scl,
-                    src_transform=scl_src.transform,
-                    src_crs=scl_src.crs,
-                    dst_transform=ref_transform,
-                    dst_crs=ref_crs,
-                    resampling=Resampling.nearest,
-                )
-
-            scl_lake = scl[in_poly]
-            non_nodata = scl_lake != 0
-            non_nodata_pct = float(np.mean(non_nodata) * 100.0)
-            local_cloud_pct = (
-                float(np.mean(np.isin(scl_lake[non_nodata], CLOUD_SHADOW_SCL)) * 100.0)
-                if np.any(non_nodata)
-                else 100.0
-            )
-            if non_nodata_pct <= 95.0 or local_cloud_pct >= float(max_local_cloud_pct):
-                rejected_reasons.append(
-                    f"{cand_date}: local cloud {local_cloud_pct:.1f}% / coverage {non_nodata_pct:.1f}%"
-                )
-                continue
-
-            _step(f"Extracting Sentinel-2 bands & building 64x64 patch for {cand_date}...")
-            band_stack: dict[str, np.ndarray] = {"B03": b03}
-            for bname in SPECTRAL_BANDS:
-                if bname == "B03":
+                if int(in_poly.sum()) == 0:
+                    rejected_reasons.append(f"{cand_date}: lake polygon outside tile")
                     continue
-                dst_raw = np.zeros(target_shape, dtype=np.float32)
-                with rasterio.open(cand.assets[bname].href) as bsrc:
+
+                scl = np.zeros(target_shape, dtype=np.uint8)
+                with rasterio.open(cand.assets["SCL"].href) as scl_src:
                     reproject(
-                        source=rasterio.band(bsrc, 1),
-                        destination=dst_raw,
-                        src_transform=bsrc.transform,
-                        src_crs=bsrc.crs,
+                        source=rasterio.band(scl_src, 1),
+                        destination=scl,
+                        src_transform=scl_src.transform,
+                        src_crs=scl_src.crs,
                         dst_transform=ref_transform,
                         dst_crs=ref_crs,
-                        resampling=Resampling.bilinear,
-                        src_nodata=0,
-                        dst_nodata=0,
+                        resampling=Resampling.nearest,
                     )
-                band_stack[bname] = np.where(dst_raw > 0, dst_raw / 10000.0, np.nan).astype(np.float32)
+
+                scl_lake = scl[in_poly]
+                non_nodata = scl_lake != 0
+                non_nodata_pct = float(np.mean(non_nodata) * 100.0)
+                local_cloud_pct = (
+                    float(np.mean(np.isin(scl_lake[non_nodata], CLOUD_SHADOW_SCL)) * 100.0)
+                    if np.any(non_nodata)
+                    else 100.0
+                )
+                if non_nodata_pct <= 95.0 or local_cloud_pct >= float(max_local_cloud_pct):
+                    rejected_reasons.append(
+                        f"{cand_date}: local cloud {local_cloud_pct:.1f}% / coverage {non_nodata_pct:.1f}%"
+                    )
+                    continue
+
+                _step(f"Extracting Sentinel-2 bands & building 64x64 patch for {cand_date}...")
+                band_stack: dict[str, np.ndarray] = {"B03": b03}
+                other_bands = [b for b in SPECTRAL_BANDS if b != "B03"]
+
+                def _fetch_band(bname: str) -> tuple[str, np.ndarray]:
+                    dst_raw = np.zeros(target_shape, dtype=np.float32)
+                    with rasterio.open(cand.assets[bname].href) as bsrc:
+                        reproject(
+                            source=rasterio.band(bsrc, 1),
+                            destination=dst_raw,
+                            src_transform=bsrc.transform,
+                            src_crs=bsrc.crs,
+                            dst_transform=ref_transform,
+                            dst_crs=ref_crs,
+                            resampling=Resampling.bilinear,
+                            src_nodata=0,
+                            dst_nodata=0,
+                        )
+                    return bname, np.where(dst_raw > 0, dst_raw / 10000.0, np.nan).astype(np.float32)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for bname, arr in pool.map(_fetch_band, other_bands):
+                        band_stack[bname] = arr
 
             ndwi = _safe_norm_diff(band_stack["B03"], band_stack["B08"])
             ndci = _safe_norm_diff(band_stack["B05"], band_stack["B04"])

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -151,6 +152,23 @@ def _clean_str(val: Any) -> str | None:
 class DataLoader:
     """Loads and serves verified project datasets and boundaries."""
 
+    _GLORIA_USECOLS = frozenset(
+        {
+            "GLORIA_ID",
+            "Site_name",
+            "Country",
+            "Date_Time_UTC",
+            "Chla",
+            "Chla_effective",
+            "TSS",
+            "Turbidity",
+            "NDCI",
+            "NDTI",
+            "NDWI_B8A",
+            "NDWI_B8",
+        }
+    )
+
     def __init__(self, root_dir: Path | None = None) -> None:
         self.root_dir = Path(root_dir) if root_dir is not None else ROOT_DIR
         self.processed_dir = self.root_dir / "data" / "processed"
@@ -168,21 +186,48 @@ class DataLoader:
         self.gloria_df: pd.DataFrame | None = None
 
         self.load_errors: dict[str, str] = {}
-        self.summary_cache: dict[tuple[str, str, str], Any] = {}
+        self.summary_cache: dict[tuple[Any, ...], Any] = {}
         self.onnx_int8_cache: dict[str, dict[str, dict[str, Any]]] = {}
+
+        self._lock = threading.RLock()
+        self._int8_locks: dict[str, threading.Lock] = {
+            lid: threading.Lock() for lid in OFFICIAL_LAKE_IDS
+        }
+        self._anomaly_obs_cache: dict[str, list[dict[str, Any]]] = {}
+        self._final_pred_cache: dict[str, list[dict[str, Any]]] = {}
+        self._patch_layer_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._observations_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        self._gloria_summary_cache: dict[str, Any] | None = None
+        self._water_bodies_response_cache: Any | None = None
+        self._artifact_inventory_cache: list[dict[str, Any]] | None = None
+        self._status_cache: dict[str, Any] | None = None
+        self._water_bodies_loaded: int = 0
 
     def load_all(self) -> None:
         """Load all required CSV, JSON, NPZ, and GeoJSON artifacts into memory."""
-        self.load_errors.clear()
-        self.onnx_int8_cache.clear()
-        self._load_anomalies_csv()
-        self._load_predictions_csv()
-        self._load_hotspots_json()
-        self._load_boundaries()
-        self._load_metrics_json()
-        self._load_optional_evaluation_jsons()
-        self._load_patches()
-        self._load_gloria_csv()
+        with self._lock:
+            self.load_errors.clear()
+            self.onnx_int8_cache.clear()
+            self.summary_cache.clear()
+            self._anomaly_obs_cache.clear()
+            self._final_pred_cache.clear()
+            self._patch_layer_cache.clear()
+            self._observations_cache.clear()
+            self._gloria_summary_cache = None
+            self._water_bodies_response_cache = None
+            self._artifact_inventory_cache = None
+            self._status_cache = None
+            self._water_bodies_loaded = 0
+
+            self._load_anomalies_csv()
+            self._load_predictions_csv()
+            self._load_hotspots_json()
+            self._load_boundaries()
+            self._load_metrics_json()
+            self._load_optional_evaluation_jsons()
+            self._load_patches()
+            self._load_gloria_csv()
+            self._precompute_record_caches()
 
     def _load_anomalies_csv(self) -> None:
         path = self.processed_dir / "sentinel_anomalies.csv"
@@ -322,7 +367,11 @@ class DataLoader:
             self.gloria_df = None
             return
         try:
-            df = pd.read_csv(path, low_memory=False)
+            df = pd.read_csv(
+                path,
+                usecols=lambda c: c in self._GLORIA_USECOLS,
+                low_memory=False,
+            )
             for col in ("Chla", "TSS", "Turbidity", "NDCI", "NDTI", "NDWI_B8A", "NDWI_B8"):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
@@ -338,6 +387,122 @@ class DataLoader:
             self.gloria_df = None
             self.load_errors["gloria_cleaned"] = str(exc)
 
+    @staticmethod
+    def _parse_anomaly_rows(sub: pd.DataFrame) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for row in sub.to_dict("records"):
+            records.append(
+                {
+                    "date": str(row["date"]),
+                    "scene_id": _clean_str(row.get("scene_id")),
+                    "NDWI_med": _clean_float(row.get("NDWI_med")),
+                    "NDCI_med": _clean_float(row.get("NDCI_med")),
+                    "NDTI_med": _clean_float(row.get("NDTI_med")),
+                    "NDCI_p90": _clean_float(row.get("NDCI_p90")),
+                    "NDTI_p90": _clean_float(row.get("NDTI_p90")),
+                    "pred_chla_proxy": _clean_float(row.get("pred_chla_proxy")),
+                    "pred_tss_proxy": _clean_float(row.get("pred_tss_proxy")),
+                    "baseline_anomaly_score": _clean_float(row.get("baseline_anomaly_score")),
+                    "is_anomaly": _clean_bool(row.get("is_anomaly")),
+                    "open_water_pct": _clean_float(row.get("open_water_pct")),
+                    "veg_cover_pct": _clean_float(row.get("veg_cover_pct")),
+                    "anomaly_drivers": _clean_str(row.get("anomaly_drivers")),
+                    "sufficient_history": _clean_bool(row.get("sufficient_history")),
+                    "tile_cloud_pct": _clean_float(row.get("tile_cloud_pct")),
+                    "local_cloud_pct": _clean_float(row.get("local_cloud_pct")),
+                    "selected_water_px": _clean_int(row.get("selected_water_px")),
+                }
+            )
+        return records
+
+    @staticmethod
+    def _parse_prediction_rows(sub: pd.DataFrame) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for row in sub.to_dict("records"):
+            records.append(
+                {
+                    "water_body_id": str(row["water_body_id"]),
+                    "date": str(row["date"]),
+                    "cloud_cover": _clean_float(row.get("cloud_cover")),
+                    "water_pixel_count": _clean_int(row.get("water_pixel_count")),
+                    "ndwi_mean": _clean_float(row.get("ndwi_mean")),
+                    "ndci_mean": _clean_float(row.get("ndci_mean")),
+                    "ndti_mean": _clean_float(row.get("ndti_mean")),
+                    "pred_chla": _clean_float(row.get("pred_chla")),
+                    "pred_tss": _clean_float(row.get("pred_tss")),
+                    "anomaly_score": _clean_float(row.get("anomaly_score")),
+                    "is_anomaly": _clean_bool(row.get("is_anomaly")),
+                }
+            )
+        return records
+
+    def _precompute_record_caches(self) -> None:
+        if self.anomalies_df is not None:
+            for lid, grp in self.anomalies_df.groupby("lake_id", sort=False):
+                self._anomaly_obs_cache[str(lid)] = self._parse_anomaly_rows(grp.sort_values("date"))
+        if self.predictions_df is not None:
+            for lid, grp in self.predictions_df.groupby("water_body_id", sort=False):
+                self._final_pred_cache[str(lid)] = self._parse_prediction_rows(grp.sort_values("date"))
+
+        loaded_cnt = 0
+        for lid in OFFICIAL_LAKE_IDS:
+            if (
+                lid in self.boundaries
+                and bool(self._anomaly_obs_cache.get(lid))
+                and bool(self._final_pred_cache.get(lid))
+            ):
+                loaded_cnt += 1
+        self._water_bodies_loaded = loaded_cnt
+        self._status_cache = {
+            "ready": self.is_ready(),
+            "datasets": {
+                "sentinel_anomalies": {
+                    "loaded": self.anomalies_df is not None,
+                    "rows": int(len(self.anomalies_df)) if self.anomalies_df is not None else 0,
+                    "error": self.load_errors.get("sentinel_anomalies"),
+                },
+                "sentinel_final_predictions": {
+                    "loaded": self.predictions_df is not None,
+                    "rows": int(len(self.predictions_df)) if self.predictions_df is not None else 0,
+                    "error": self.load_errors.get("sentinel_final_predictions"),
+                },
+                "spatial_hotspots": {
+                    "loaded": self.hotspots is not None,
+                    "lakes": len(self.hotspots) if self.hotspots is not None else 0,
+                    "error": self.load_errors.get("spatial_hotspots"),
+                },
+                "lake_boundaries": {
+                    "loaded": len(self.boundaries) == len(OFFICIAL_LAKE_IDS),
+                    "count": len(self.boundaries),
+                    "errors": {
+                        k: v for k, v in self.load_errors.items() if k.startswith("boundary_")
+                    },
+                },
+                "metrics_comparison": {
+                    "loaded": self.metrics_comparison is not None,
+                    "error": self.load_errors.get("metrics_comparison"),
+                },
+            },
+        }
+
+    def get_water_bodies_loaded_count(self) -> int:
+        if self._status_cache is not None:
+            return self._water_bodies_loaded
+        cnt = 0
+        for meta in self.get_all_water_bodies():
+            has_boundary = meta.lake_id in self.boundaries
+            has_anom = (
+                self.anomalies_df is not None
+                and not self.anomalies_df[self.anomalies_df["lake_id"] == meta.lake_id].empty
+            )
+            has_pred = (
+                self.predictions_df is not None
+                and not self.predictions_df[self.predictions_df["water_body_id"] == meta.lake_id].empty
+            )
+            if has_boundary and has_anom and has_pred:
+                cnt += 1
+        return cnt
+
     def is_ready(self) -> bool:
         return (
             self.anomalies_df is not None
@@ -348,6 +513,8 @@ class DataLoader:
         )
 
     def get_status(self) -> dict[str, Any]:
+        if self._status_cache is not None:
+            return self._status_cache
         return {
             "ready": self.is_ready(),
             "datasets": {
@@ -407,32 +574,14 @@ class DataLoader:
             raise FileNotFoundError(
                 f"sentinel_anomalies.csv unavailable: {self.load_errors.get('sentinel_anomalies')}"
             )
+        cached = self._anomaly_obs_cache.get(water_body_id)
+        if cached is not None:
+            return [dict(r) for r in cached]
         sub = self.anomalies_df[self.anomalies_df["lake_id"] == water_body_id].sort_values("date")
-        records: list[dict[str, Any]] = []
-        for _, row in sub.iterrows():
-            records.append(
-                {
-                    "date": str(row["date"]),
-                    "scene_id": _clean_str(row.get("scene_id")),
-                    "NDWI_med": _clean_float(row.get("NDWI_med")),
-                    "NDCI_med": _clean_float(row.get("NDCI_med")),
-                    "NDTI_med": _clean_float(row.get("NDTI_med")),
-                    "NDCI_p90": _clean_float(row.get("NDCI_p90")),
-                    "NDTI_p90": _clean_float(row.get("NDTI_p90")),
-                    "pred_chla_proxy": _clean_float(row.get("pred_chla_proxy")),
-                    "pred_tss_proxy": _clean_float(row.get("pred_tss_proxy")),
-                    "baseline_anomaly_score": _clean_float(row.get("baseline_anomaly_score")),
-                    "is_anomaly": _clean_bool(row.get("is_anomaly")),
-                    "open_water_pct": _clean_float(row.get("open_water_pct")),
-                    "veg_cover_pct": _clean_float(row.get("veg_cover_pct")),
-                    "anomaly_drivers": _clean_str(row.get("anomaly_drivers")),
-                    "sufficient_history": _clean_bool(row.get("sufficient_history")),
-                    "tile_cloud_pct": _clean_float(row.get("tile_cloud_pct")),
-                    "local_cloud_pct": _clean_float(row.get("local_cloud_pct")),
-                    "selected_water_px": _clean_int(row.get("selected_water_px")),
-                }
-            )
-        return records
+        records = self._parse_anomaly_rows(sub)
+        with self._lock:
+            self._anomaly_obs_cache[water_body_id] = records
+        return [dict(r) for r in records]
 
     def get_final_predictions(self, water_body_id: str) -> list[dict[str, Any]]:
         """Return chronological observations from `sentinel_final_predictions.csv`."""
@@ -442,27 +591,16 @@ class DataLoader:
                 "sentinel_final_predictions.csv unavailable: "
                 f"{self.load_errors.get('sentinel_final_predictions')}"
             )
+        cached = self._final_pred_cache.get(water_body_id)
+        if cached is not None:
+            return [dict(r) for r in cached]
         sub = self.predictions_df[
             self.predictions_df["water_body_id"] == water_body_id
         ].sort_values("date")
-        records: list[dict[str, Any]] = []
-        for _, row in sub.iterrows():
-            records.append(
-                {
-                    "water_body_id": str(row["water_body_id"]),
-                    "date": str(row["date"]),
-                    "cloud_cover": _clean_float(row.get("cloud_cover")),
-                    "water_pixel_count": _clean_int(row.get("water_pixel_count")),
-                    "ndwi_mean": _clean_float(row.get("ndwi_mean")),
-                    "ndci_mean": _clean_float(row.get("ndci_mean")),
-                    "ndti_mean": _clean_float(row.get("ndti_mean")),
-                    "pred_chla": _clean_float(row.get("pred_chla")),
-                    "pred_tss": _clean_float(row.get("pred_tss")),
-                    "anomaly_score": _clean_float(row.get("anomaly_score")),
-                    "is_anomaly": _clean_bool(row.get("is_anomaly")),
-                }
-            )
-        return records
+        records = self._parse_prediction_rows(sub)
+        with self._lock:
+            self._final_pred_cache[water_body_id] = records
+        return [dict(r) for r in records]
 
     def get_latest_observation(
         self,
@@ -546,8 +684,10 @@ class DataLoader:
         water_body_id: str,
         observation_date: str,
         risk_level: str,
+        extra_key: tuple[Any, ...] = (),
     ) -> Any | None:
-        return self.summary_cache.get((water_body_id, observation_date, risk_level))
+        with self._lock:
+            return self.summary_cache.get((water_body_id, observation_date, risk_level, *extra_key))
 
     def set_cached_summary(
         self,
@@ -555,8 +695,12 @@ class DataLoader:
         observation_date: str,
         risk_level: str,
         summary: Any,
+        extra_key: tuple[Any, ...] = (),
     ) -> None:
-        self.summary_cache[(water_body_id, observation_date, risk_level)] = summary
+        with self._lock:
+            if len(self.summary_cache) >= 256:
+                self.summary_cache.pop(next(iter(self.summary_cache)))
+            self.summary_cache[(water_body_id, observation_date, risk_level, *extra_key)] = summary
 
     def get_patch_archive(self, water_body_id: str) -> dict[str, Any] | None:
         self.validate_water_body_id(water_body_id)
@@ -590,6 +734,11 @@ class DataLoader:
         layer_key = layer.strip().upper()
         if layer_key not in ("NDWI", "NDCI", "NDTI"):
             raise ValueError(f"Unsupported spectral layer '{layer}'. Expected NDWI, NDCI, or NDTI.")
+
+        cache_key = (water_body_id, target_date, layer_key)
+        cached = self._patch_layer_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         t_idx = dates.index(target_date)
         frame = archive["patches"][t_idx]
@@ -635,12 +784,9 @@ class DataLoader:
                 raise ValueError("Patch archive missing NDTI channels.")
             vmin, vmax = -0.3, 0.4
 
-        grid_list = [
-            [float(v) if math.isfinite(float(v)) else None for v in row]
-            for row in grid
-        ]
-        mask_list = [[bool(v) for v in row] for row in water_mask]
-        return {
+        grid_list = np.where(np.isfinite(grid), grid.astype(object), None).tolist()
+        mask_list = water_mask.tolist()
+        payload = {
             "lake_id": water_body_id,
             "date": target_date,
             "layer": layer_key,
@@ -650,9 +796,15 @@ class DataLoader:
             "grid": grid_list,
             "water_mask": mask_list,
         }
+        with self._lock:
+            self._patch_layer_cache[cache_key] = payload
+        return payload
 
     def get_gloria_summary(self) -> dict[str, Any]:
         """Return GLORIA summary statistics and clean sample records."""
+        if self._gloria_summary_cache is not None:
+            return self._gloria_summary_cache
+
         total_scenes = int(len(self.anomalies_df)) if self.anomalies_df is not None else 0
         total_sites = (
             int(self.anomalies_df["lake_id"].nunique())
@@ -682,7 +834,8 @@ class DataLoader:
             sub = sub[(sub["Chla_effective"] > 0) & (sub["TSS"] > 0)]
             if len(sub) > 1500:
                 sub = sub.sample(n=1500, random_state=42)
-            for _, r in sub.iterrows():
+            cols = [c for c in ("Chla_effective", "TSS", "Site_name", "Country") if c in sub.columns]
+            for r in sub[cols].to_dict("records"):
                 scatter_rows.append(
                     {
                         "Chla_effective": _clean_float(r.get("Chla_effective")),
@@ -709,7 +862,7 @@ class DataLoader:
             if c in df.columns
         ]
         sample_rows: list[dict[str, Any]] = []
-        for _, r in df[preview_cols].head(200).iterrows():
+        for r in df[preview_cols].head(200).to_dict("records"):
             rec: dict[str, Any] = {}
             for col in preview_cols:
                 val = r.get(col)
@@ -719,7 +872,7 @@ class DataLoader:
                     rec[col] = _clean_float(val)
             sample_rows.append(rec)
 
-        return {
+        summary = {
             "available": True,
             "source": "data/processed/gloria_cleaned.csv",
             "total_rows": int(len(df)),
@@ -730,9 +883,14 @@ class DataLoader:
             "scatter_rows": scatter_rows,
             "sample_rows": sample_rows,
         }
+        with self._lock:
+            self._gloria_summary_cache = summary
+        return summary
 
     def get_artifact_inventory(self) -> list[dict[str, Any]]:
         """Inspect persisted processed data, boundaries, patches, and model artifacts on disk."""
+        if self._artifact_inventory_cache is not None:
+            return self._artifact_inventory_cache
         checks: list[tuple[str, str]] = [
             ("sentinel_anomalies", "data/processed/sentinel_anomalies.csv"),
             ("sentinel_final_predictions", "data/processed/sentinel_final_predictions.csv"),
@@ -768,4 +926,6 @@ class DataLoader:
                     "size_kb": round(p.stat().st_size / 1024.0, 1) if exists else 0.0,
                 }
             )
+        with self._lock:
+            self._artifact_inventory_cache = items
         return items

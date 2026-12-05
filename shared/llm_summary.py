@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import time
 from typing import Any, Literal, Mapping, Sequence
 
 import httpx
@@ -37,6 +38,17 @@ RiskLevel = Literal["LOW", "MEDIUM", "HIGH"]
 GeneratedBy = Literal["ollama", "groq", "gemini", "deterministic_fallback"]
 
 LLM_TIMEOUT_SECONDS = 8.0
+_LLM_CONNECT_TIMEOUT = 3.0
+_LLM_TOTAL_BUDGET_SECONDS = 12.0
+
+
+def _llm_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=_LLM_CONNECT_TIMEOUT,
+        read=LLM_TIMEOUT_SECONDS,
+        write=5.0,
+        pool=_LLM_CONNECT_TIMEOUT,
+    )
 
 _FORBIDDEN_CLAIM_PATTERNS = (
     r"\bconfirmed\s+(?:water\s+)?pollution\b",
@@ -364,7 +376,7 @@ def _call_ollama(ollama_url: str, prompt: str) -> dict[str, Any]:
         url = f"{url}/api/generate"
     model = os.getenv("OLLAMA_MODEL", "llama3.2")
     body = {"model": model, "prompt": prompt, "stream": False, "format": "json"}
-    resp = httpx.post(url, json=body, timeout=LLM_TIMEOUT_SECONDS)
+    resp = httpx.post(url, json=body, timeout=_llm_timeout())
     resp.raise_for_status()
     data = resp.json()
     raw = data.get("response") or data.get("message", {}).get("content") or ""
@@ -384,7 +396,7 @@ def _call_groq(api_key: str, prompt: str) -> dict[str, Any]:
         "https://api.groq.com/openai/v1/chat/completions",
         headers=headers,
         json=body,
-        timeout=LLM_TIMEOUT_SECONDS,
+        timeout=_llm_timeout(),
     )
     resp.raise_for_status()
     data = resp.json()
@@ -403,7 +415,7 @@ def _call_gemini(api_key: str, prompt: str) -> dict[str, Any]:
         url,
         params={"key": api_key},
         json=body,
-        timeout=LLM_TIMEOUT_SECONDS,
+        timeout=_llm_timeout(),
     )
     resp.raise_for_status()
     data = resp.json()
@@ -448,6 +460,7 @@ def generate_incident_summary(
         proxy_estimates=proxies,
     )
 
+    deadline = time.monotonic() + _LLM_TOTAL_BUDGET_SECONDS
     ollama_url = os.getenv("OLLAMA_URL", "").strip()
     if ollama_url:
         try:
@@ -462,7 +475,7 @@ def generate_incident_summary(
             pass
 
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    if groq_key:
+    if groq_key and time.monotonic() < deadline:
         try:
             payload = _call_groq(groq_key, prompt)
             return _validate_llm_payload(
@@ -475,7 +488,7 @@ def generate_incident_summary(
             pass
 
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if gemini_key:
+    if gemini_key and time.monotonic() < deadline:
         try:
             payload = _call_gemini(gemini_key, prompt)
             return _validate_llm_payload(

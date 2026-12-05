@@ -28,6 +28,7 @@ from frontend.api_client import (
     fetch_patch_layer,
     fetch_water_bodies,
     get_api_base_url,
+    is_local_backend_url,
     post_fetch_latest_scene,
     post_report,
 )
@@ -197,7 +198,17 @@ def _get_lake_archive_meta(
     live_entry: dict[str, Any] | None = None,
 ) -> tuple[date, date, list[str]]:
     """Return `(avail_min, avail_max, available_models)` for `lake_id` from backend + live scene."""
-    obs_resp = fetch_observations(api_url, lake_id)
+    obs_resp = fetch_observations(
+        api_url,
+        lake_id,
+        model="CNN-LSTM (ONNX FP32)",
+        start_date=None,
+        end_date=None,
+        z_thresh=2.0,
+        chla_thresh=30.0,
+        tss_thresh=50.0,
+        include_all_models=False,
+    )
     min_d = _parse_iso(obs_resp.get("archive_min_date")) or date(2024, 6, 1)
     max_d = _parse_iso(obs_resp.get("archive_max_date")) or date.today()
     if live_entry and isinstance(live_entry.get("record"), dict):
@@ -213,29 +224,54 @@ def _get_lake_archive_meta(
     return min_d, max_d, model_opts
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=60, max_entries=8, show_spinner=False)
+def _cached_fetch_health(api_url: str, retry_token: int) -> dict[str, Any]:
+    _ = retry_token
+    return fetch_health(api_url)
+
+
+@st.cache_data(ttl=300, max_entries=64, show_spinner=False)
 def _load_filtered_api_bundle(
     api_url: str,
     lake: str,
-    start_date_iso: str,
-    end_date_iso: str,
     model_choice: str,
     z_thresh: float,
     chla_thresh: float,
     tss_thresh: float,
+    include_all_models: bool = False,
 ) -> dict[str, Any]:
-    """Cached backend query keyed explicitly on lake, start_date, end_date, model, and cutoffs."""
-    obs_payload = fetch_observations(
+    """Cached backend query keyed on lake, model, and cutoffs (date filtering is local)."""
+    return fetch_observations(
         api_url,
         lake,
         model=model_choice,
-        start_date=start_date_iso,
-        end_date=end_date_iso,
+        start_date=None,
+        end_date=None,
         z_thresh=z_thresh,
         chla_thresh=chla_thresh,
         tss_thresh=tss_thresh,
+        include_all_models=include_all_models,
     )
-    return obs_payload
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def _cached_pdf_bytes(
+    water_body: dict[str, Any],
+    report: dict[str, Any],
+    latest_row: dict[str, Any],
+    model_choice: str,
+) -> bytes:
+    return build_inspection_pdf_bytes(
+        water_body=water_body,
+        report=report,
+        latest_row=latest_row,
+        model_choice=model_choice,
+    )
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def _cached_csv_bytes(records: list[dict[str, Any]]) -> bytes:
+    return build_filtered_csv_bytes(records)
 
 
 def get_filtered_data(
@@ -251,6 +287,7 @@ def get_filtered_data(
     tss_thresh: float,
     risk_filter: str = "All",
     live_entry: dict[str, Any] | None = None,
+    include_all_models: bool = False,
 ) -> dict[str, Any]:
     """Single source of truth for loading and filtering observations, hotspots, and summary metrics."""
     s_iso = start_date.isoformat()
@@ -259,12 +296,11 @@ def get_filtered_data(
     obs_payload = _load_filtered_api_bundle(
         api_url,
         lake,
-        s_iso,
-        e_iso,
         model_choice,
         float(z_thresh),
         float(chla_thresh),
         float(tss_thresh),
+        include_all_models=include_all_models,
     )
 
     merged_rows, active_live = _merge_live_record(
@@ -291,6 +327,13 @@ def get_filtered_data(
     if obs_date:
         if is_live_scene:
             raw_hotspots = list(active_live.get("hotspots") or [])  # type: ignore[union-attr]
+        elif (
+            obs_payload.get("hotspots_available", True)
+            and latest_row is not None
+            and "hotspots" in latest_row
+            and latest_row.get("hotspots") is not None
+        ):
+            raw_hotspots = list(latest_row.get("hotspots") or [])
         else:
             try:
                 hs_resp = fetch_hotspots(api_url, lake, date=obs_date)
@@ -374,6 +417,7 @@ def _init_state(api_url: str, site_ids: list[str]) -> None:
         "main_nav": "overview",
         "live_fetched_data": {},
         "selected_hotspot_id": None,
+        "last_map_popup_handled": None,
         "hs_show_all": False,
         "fetch_notice": None,
         "report_cache": {},
@@ -391,6 +435,29 @@ def _apply_date_preset_cb(preset: str, min_d: date, max_d: date) -> None:
     st.session_state["active_start_date"] = s_d
     st.session_state["active_end_date"] = e_d
     st.session_state["selected_hotspot_id"] = None
+    st.session_state["last_map_popup_handled"] = None
+
+
+def _on_date_range_change_cb(min_d: date, max_d: date) -> None:
+    raw_val = st.session_state.get("date_range")
+    if isinstance(raw_val, (tuple, list)) and len(raw_val) == 2:
+        d_s, d_e = raw_val[0], raw_val[1]
+        if (
+            isinstance(d_s, date)
+            and isinstance(d_e, date)
+            and not isinstance(d_s, datetime)
+            and not isinstance(d_e, datetime)
+            and d_s <= d_e
+        ):
+            st.session_state["active_start_date"] = d_s
+            st.session_state["active_end_date"] = d_e
+            st.session_state["selected_hotspot_id"] = None
+            st.session_state["last_map_popup_handled"] = None
+            matched_preset = next(
+                (p for p in DATE_PRESETS if _compute_preset_range(p, min_d, max_d) == (d_s, d_e)),
+                "Custom",
+            )
+            st.session_state["date_preset"] = matched_preset
 
 
 def _reset_filters_cb(min_d: date, max_d: date, model_options: list[str]) -> None:
@@ -406,6 +473,7 @@ def _reset_filters_cb(min_d: date, max_d: date, model_options: list[str]) -> Non
     st.session_state["sb_tss_slider"] = 50.0
     st.session_state["map_overlay"] = OVERLAY_OPTIONS[0]
     st.session_state["selected_hotspot_id"] = None
+    st.session_state["last_map_popup_handled"] = None
     st.session_state["hs_show_all"] = False
 
 
@@ -483,6 +551,7 @@ def _render_tab_overview_map(
     bundle: dict[str, Any],
     boundary: dict[str, Any] | None,
     overlay: str,
+    risk_filter: str,
     theme_type: str,
 ) -> None:
     water_body = bundle["water_body"]
@@ -558,19 +627,25 @@ def _render_tab_overview_map(
         if fmap is None:
             st.error("Map unavailable: verified coordinates for this site are missing or invalid.")
         else:
+            pin_gen = int(st.session_state.get("map_pin_gen", 0))
             map_state = st_folium(
                 fmap,
                 width=None,
                 height=520,
                 use_container_width=True,
                 returned_objects=["last_object_clicked_popup"],
-                key=f"aw_map_{lake_id}_{layer_key}_{obs_date or 'none'}_{selected_hid or 'none'}",
+                key=f"aw_map_{lake_id}_{layer_key}_{obs_date or 'none'}_{risk_filter}_{selected_hid or 'none'}_{pin_gen}",
             )
-            clicked_id = _match_clicked_hotspot(
-                (map_state or {}).get("last_object_clicked_popup"),
-                active_hotspots,
-            )
-            if clicked_id and clicked_id != st.session_state.get("selected_hotspot_id"):
+            raw_popup = (map_state or {}).get("last_object_clicked_popup")
+            clicked_id = _match_clicked_hotspot(raw_popup, active_hotspots)
+            popup_token = (lake_id, obs_date, layer_key, risk_filter, str(raw_popup)) if raw_popup else None
+            if (
+                clicked_id
+                and popup_token is not None
+                and popup_token != st.session_state.get("last_map_popup_handled")
+                and clicked_id != st.session_state.get("selected_hotspot_id")
+            ):
+                st.session_state["last_map_popup_handled"] = popup_token
                 st.session_state["selected_hotspot_id"] = clicked_id
                 st.rerun()
 
@@ -661,7 +736,12 @@ def _render_tab_overview_map(
                             width="stretch",
                             help=f"Highlight {hid} on the map",
                         ):
-                            st.session_state["selected_hotspot_id"] = None if is_sel else hid
+                            if is_sel:
+                                st.session_state["selected_hotspot_id"] = None
+                                st.session_state["last_map_popup_handled"] = None
+                                st.session_state["map_pin_gen"] = int(st.session_state.get("map_pin_gen", 0)) + 1
+                            else:
+                                st.session_state["selected_hotspot_id"] = hid
                             st.rerun()
 
             if len(sorted_hs) > DEFAULT_HOTSPOTS_LIMIT:
@@ -696,6 +776,8 @@ def _render_tab_overview_map(
                     )
                     if st.button("Clear hotspot pin", key=f"clear_hs_{lake_id}", width="stretch"):
                         st.session_state["selected_hotspot_id"] = None
+                        st.session_state["last_map_popup_handled"] = None
+                        st.session_state["map_pin_gen"] = int(st.session_state.get("map_pin_gen", 0)) + 1
                         st.rerun()
 
     inv_exp = st.expander(
@@ -858,17 +940,23 @@ def _render_tab_trends_anomalies(
             + " during this window.</div>",
             unsafe_allow_html=True,
         )
-        all_exp = st.expander("View observations in selected window", expanded=False, key="aw_all_obs_exp")
-        with all_exp:
-            if not table_rows:
-                st.info("No observations match the selected risk filter.")
-            else:
-                st.dataframe(
-                    pd.DataFrame(_to_table_rows(list(reversed(table_rows)))),
-                    width="stretch",
-                    hide_index=True,
-                    alt="Chronological observations log",
-                )
+        all_exp = st.expander(
+            "View observations in selected window",
+            expanded=False,
+            key="aw_all_obs_exp",
+            on_change="rerun",
+        )
+        if all_exp.open:
+            with all_exp:
+                if not table_rows:
+                    st.info("No observations match the selected risk filter.")
+                else:
+                    st.dataframe(
+                        pd.DataFrame(_to_table_rows(list(reversed(table_rows)))),
+                        width="stretch",
+                        hide_index=True,
+                        alt="Chronological observations log",
+                    )
     else:
         st.dataframe(
             pd.DataFrame(_to_table_rows(list(reversed(anom_rows)))),
@@ -950,6 +1038,7 @@ def _render_tab_incident_report(
                         anomaly_thresh=z_thresh,
                         chla_bloom=chla_thresh,
                         tss_high=tss_thresh,
+                        regenerate=force_regen,
                         latest_row=latest_row,
                         site_type=str(water_body.get("site_type", "lake")),
                     )
@@ -1031,19 +1120,26 @@ def _render_tab_incident_report(
             unsafe_allow_html=True,
         )
 
-    with st.expander("Raw Validated Assessment JSON Viewer", expanded=False):
-        st.json(report)
+    raw_exp = st.expander(
+        "Raw Validated Assessment JSON Viewer",
+        expanded=False,
+        key=f"aw_raw_report_exp_{lake_id}_{obs_date}",
+        on_change="rerun",
+    )
+    if raw_exp.open:
+        with raw_exp:
+            st.json(report)
 
     with st.container(border=True):
         st.markdown('<div class="aw-panel-title" style="margin-bottom:4px;">Export Screening Deliverables</div>', unsafe_allow_html=True)
         st.caption(f"Exports reflect {water_body['lake_name']} ({filtered_rows[0]['date']} to {obs_date}, {len(filtered_rows)} observations).")
-        pdf_bytes = build_inspection_pdf_bytes(
+        pdf_bytes = _cached_pdf_bytes(
             water_body=water_body,
             report=report,
             latest_row=latest_row,
             model_choice=model_choice,
         )
-        csv_bytes = build_filtered_csv_bytes(filtered_rows)
+        csv_bytes = _cached_csv_bytes(filtered_rows)
 
         exp_c1, exp_c2 = st.columns(2, gap="medium")
         with exp_c1:
@@ -1073,11 +1169,41 @@ def _render_tab_model_evaluation(
     api_url: str,
     bundle: dict[str, Any],
     model_choice: str,
+    z_thresh: float,
+    chla_thresh: float,
+    tss_thresh: float,
     theme_type: str,
 ) -> None:
     water_body = bundle["water_body"]
     filtered_rows = bundle["records"]
     pal = get_palette(theme_type)
+
+    if filtered_rows and not any(r.get("cnn_int8_chla") is not None for r in filtered_rows):
+        try:
+            full_obs = _load_filtered_api_bundle(
+                api_url,
+                str(water_body["lake_id"]),
+                model_choice,
+                float(z_thresh),
+                float(chla_thresh),
+                float(tss_thresh),
+                include_all_models=True,
+            )
+            s_iso, e_iso = bundle["start_iso"], bundle["end_iso"]
+            by_dt = {r["date"]: r for r in (full_obs.get("records") or [])}
+            filtered_rows = [
+                {
+                    **r,
+                    "cnn_int8_chla": by_dt.get(r["date"], {}).get("cnn_int8_chla", r.get("cnn_int8_chla")),
+                    "cnn_int8_tss": by_dt.get(r["date"], {}).get("cnn_int8_tss", r.get("cnn_int8_tss")),
+                    "cnn_int8_anomaly_score": by_dt.get(r["date"], {}).get("cnn_int8_anomaly_score", r.get("cnn_int8_anomaly_score")),
+                }
+                if s_iso <= str(r.get("date") or "") <= e_iso
+                else r
+                for r in filtered_rows
+            ]
+        except BackendAPIError:
+            pass
 
     # 1. Site & Date-Window Model Telemetry (wired directly to lake & date range)
     st.markdown(
@@ -1312,9 +1438,16 @@ def _render_tab_model_evaluation(
                 )
             st.dataframe(pd.DataFrame(fmt_rows), width="stretch", hide_index=True, alt="ONNX deployment benchmark table")
 
-        with st.expander("Dataset Provenance & Known Benchmark Limitations", expanded=False):
-            for lim in metrics_cmp.get("limitations") or []:
-                st.markdown(f"- {lim}")
+        lim_exp = st.expander(
+            "Dataset Provenance & Known Benchmark Limitations",
+            expanded=False,
+            key="aw_lim_exp",
+            on_change="rerun",
+        )
+        if lim_exp.open:
+            with lim_exp:
+                for lim in metrics_cmp.get("limitations") or []:
+                    st.markdown(f"- {lim}")
 
     st.markdown('<div class="aw-panel-title" style="margin-top:16px;">Dataset Provenance: GLORIA In-Situ &amp; Sentinel-2 L2A Archive</div>', unsafe_allow_html=True)
     if gloria_data.get("error"):
@@ -1347,8 +1480,15 @@ def _render_tab_model_evaluation(
 
         sample_df: pd.DataFrame = gloria_data.get("sample_df", pd.DataFrame())
         if not sample_df.empty:
-            with st.expander("Inspect QC-Passed GLORIA Sample Table (Top 200 rows)", expanded=False):
-                st.dataframe(sample_df, width="stretch", hide_index=True, alt="GLORIA sample table")
+            gloria_exp = st.expander(
+                "Inspect QC-Passed GLORIA Sample Table (Top 200 rows)",
+                expanded=False,
+                key="aw_gloria_sample_exp",
+                on_change="rerun",
+            )
+            if gloria_exp.open:
+                with gloria_exp:
+                    st.dataframe(sample_df, width="stretch", hide_index=True, alt="GLORIA sample table")
     else:
         _render_missing_banner(
             "GLORIA calibration dataset missing on backend",
@@ -1370,14 +1510,22 @@ def main() -> None:
 
     api_url = get_api_base_url()
 
+    spinner_msg = (
+        "Connecting to local AquaWatch backend..."
+        if is_local_backend_url(api_url)
+        else "Connecting to AquaWatch backend. The cloud server may take up to 60 seconds to wake up..."
+    )
+    retry_token = int(st.session_state.get("backend_retry_token", 0))
     try:
-        with st.spinner("Connecting to AquaWatch backend. The cloud server may take up to 60 seconds to wake up..."):
-            health = fetch_health(api_url)
+        with st.spinner(spinner_msg):
+            health = _cached_fetch_health(api_url, retry_token)
             registry, _ = fetch_water_bodies(api_url)
     except BackendAPIError as exc:
         st.error(f"Backend Connection Failed ({api_url}): {exc.detail}")
         if st.button("Retry Connection", key="btn_retry_backend_boot", icon=":material/refresh:"):
-            st.session_state["backend_retry_token"] = int(st.session_state.get("backend_retry_token", 0)) + 1
+            _cached_fetch_health.clear()
+            fetch_water_bodies.clear()
+            st.session_state["backend_retry_token"] = retry_token + 1
             st.rerun()
         return
 
@@ -1479,6 +1627,7 @@ def main() -> None:
         if lake_changed:
             st.session_state["last_lake_id"] = chosen_site
             st.session_state["selected_hotspot_id"] = None
+            st.session_state["last_map_popup_handled"] = None
             st.session_state["hs_show_all"] = False
             st.session_state["fetch_notice"] = None
 
@@ -1526,6 +1675,8 @@ def main() -> None:
             max_value=avail_max,
             key="date_range",
             format="YYYY-MM-DD",
+            on_change=_on_date_range_change_cb,
+            args=(avail_min, avail_max),
             help=f"Available Sentinel-2 archive for {registry[chosen_site]['lake_name']}: {avail_min.isoformat()} to {avail_max.isoformat()}.",
         )
 
@@ -1707,6 +1858,9 @@ def main() -> None:
     if chosen_model.startswith("Unavailable"):
         st.warning("No executable model artifacts were reported by backend. Displaying available telemetry only.")
 
+    current_nav = str(st.session_state.get("main_nav") or "overview")
+    need_all_models = current_nav == "eval" or ("int8" in chosen_model.lower())
+
     with st.spinner(f"Loading data for {water_body['lake_name']} ({active_start.isoformat()} to {active_end.isoformat()})..."):
         try:
             bundle = get_filtered_data(
@@ -1721,6 +1875,7 @@ def main() -> None:
                 tss_thresh=chosen_tss,
                 risk_filter=risk_filter,
                 live_entry=(st.session_state.get("live_fetched_data") or {}).get(chosen_site),
+                include_all_models=need_all_models,
             )
         except BackendAPIError as exc:
             st.error(f"Failed to retrieve observations for {water_body['lake_name']} from backend: {exc.detail}")
@@ -1762,6 +1917,11 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
+    active_high_cnt = (
+        sum(1 for h in active_hotspots if (_finite_float(h.get("severity_score")) or 0.0) >= 0.70)
+        if active_hotspots is not None
+        else 0
+    )
     st.markdown(
         render_active_filters_strip(
             lake_name=water_body["lake_name"],
@@ -1769,7 +1929,7 @@ def main() -> None:
             end_date_str=active_end.strftime("%d %b %Y"),
             scene_count=len(filtered_rows),
             hotspot_count=len(active_hotspots) if active_hotspots is not None else 0,
-            high_risk_count=bundle["high_sev_hotspots"] or 0,
+            high_risk_count=active_high_cnt,
             risk_filter=risk_filter,
             model_choice=chosen_model,
         ),
@@ -1864,6 +2024,7 @@ def main() -> None:
             bundle=bundle,
             boundary=boundary,
             overlay=chosen_overlay,
+            risk_filter=risk_filter,
             theme_type=theme_type,
         )
     elif active_nav == "trends":
@@ -1891,6 +2052,9 @@ def main() -> None:
             api_url=api_url,
             bundle=bundle,
             model_choice=chosen_model,
+            z_thresh=chosen_z,
+            chla_thresh=chosen_chla,
+            tss_thresh=chosen_tss,
             theme_type=theme_type,
         )
 

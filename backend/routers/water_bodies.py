@@ -110,8 +110,9 @@ def _get_int8_predictions(
     inference: ModelInferenceService | None,
     lake_id: str,
 ) -> dict[str, dict[str, Any]]:
-    if lake_id in loader.onnx_int8_cache:
-        return loader.onnx_int8_cache[lake_id]
+    cached = loader.onnx_int8_cache.get(lake_id)
+    if cached is not None:
+        return cached
     if inference is None or "int8" not in getattr(inference, "onnx_sessions", {}):
         return {}
     if inference.norm_stats is None or inference.residual_stats is None:
@@ -120,64 +121,75 @@ def _get_int8_predictions(
     if archive is None:
         return {}
 
-    patches = archive["patches"]
-    patch_dates = archive["dates"]
-    if patches.ndim != 4 or len(patch_dates) < 5:
-        return {}
+    lock = loader._int8_locks.get(lake_id) or loader._lock
+    with lock:
+        cached = loader.onnx_int8_cache.get(lake_id)
+        if cached is not None:
+            return cached
 
-    anom_records = loader.get_anomaly_observations(lake_id)
-    rec_by_date = {r["date"]: r for r in anom_records}
+        patches = archive["patches"]
+        patch_dates = archive["dates"]
+        if patches.ndim != 4 or len(patch_dates) < 5:
+            return {}
 
-    seqs: list[np.ndarray] = []
-    actuals: list[list[float]] = []
-    target_dates: list[str] = []
-    for idx in range(4, len(patch_dates)):
-        dt = patch_dates[idx]
-        row = rec_by_date.get(dt)
-        if not row:
-            continue
-        vals = [
-            _finite_or_none(row.get("NDWI_med")),
-            _finite_or_none(row.get("NDCI_med")),
-            _finite_or_none(row.get("NDTI_med")),
-            _finite_or_none(row.get("pred_chla_proxy")),
-            _finite_or_none(row.get("pred_tss_proxy")),
-        ]
-        if any(v is None for v in vals):
-            continue
-        seqs.append(patches[idx - 4 : idx])
-        actuals.append([float(v) for v in vals])  # type: ignore[arg-type]
-        target_dates.append(dt)
+        anom_records = loader.get_anomaly_observations(lake_id)
+        rec_by_date = {r["date"]: r for r in anom_records}
 
-    if not seqs:
-        return {}
+        seqs: list[np.ndarray] = []
+        actuals: list[list[float]] = []
+        target_dates: list[str] = []
+        for idx in range(4, len(patch_dates)):
+            dt = patch_dates[idx]
+            row = rec_by_date.get(dt)
+            if not row:
+                continue
+            vals = [
+                _finite_or_none(row.get("NDWI_med")),
+                _finite_or_none(row.get("NDCI_med")),
+                _finite_or_none(row.get("NDTI_med")),
+                _finite_or_none(row.get("pred_chla_proxy")),
+                _finite_or_none(row.get("pred_tss_proxy")),
+            ]
+            if any(v is None for v in vals):
+                continue
+            seqs.append(patches[idx - 4 : idx])
+            actuals.append([float(v) for v in vals])  # type: ignore[arg-type]
+            target_dates.append(dt)
 
-    out = inference.score_sequence_anomaly(
-        np.stack(seqs, axis=0),
-        np.asarray(actuals, dtype=np.float32),
-        variant="int8",
-    )
-    if not out.get("available"):
-        return {}
+        if not seqs:
+            return {}
 
-    scores = out["anomaly_score"] if isinstance(out["anomaly_score"], list) else [out["anomaly_score"]]
-    flags = out["is_anomaly"] if isinstance(out["is_anomaly"], list) else [out["is_anomaly"]]
-    preds = out["predicted_raw"]
-    if len(target_dates) == 1 and isinstance(preds, dict):
-        pred_rows = [[preds["NDWI"], preds["NDCI"], preds["NDTI"], preds["Chla"], preds["TSS"]]]
-    else:
-        pred_rows = preds
+        out = inference.score_sequence_anomaly(
+            np.stack(seqs, axis=0),
+            np.asarray(actuals, dtype=np.float32),
+            variant="int8",
+        )
+        if not out.get("available"):
+            return {}
 
-    result: dict[str, dict[str, Any]] = {}
-    for dt, sc, flg, pr in zip(target_dates, scores, flags, pred_rows):
-        result[dt] = {
-            "chla": _finite_or_none(pr[3]),
-            "tss": _finite_or_none(pr[4]),
-            "anomaly_score": _finite_or_none(sc),
-            "is_anomaly": bool(flg),
-        }
-    loader.onnx_int8_cache[lake_id] = result
-    return result
+        scores = out["anomaly_score"] if isinstance(out["anomaly_score"], list) else [out["anomaly_score"]]
+        flags = out["is_anomaly"] if isinstance(out["is_anomaly"], list) else [out["is_anomaly"]]
+        preds = out["predicted_raw"]
+        if len(target_dates) == 1 and isinstance(preds, dict):
+            pred_rows = [[preds["NDWI"], preds["NDCI"], preds["NDTI"], preds["Chla"], preds["TSS"]]]
+        else:
+            pred_rows = preds
+
+        result: dict[str, dict[str, Any]] = {}
+        for dt, sc, flg, pr in zip(target_dates, scores, flags, pred_rows):
+            result[dt] = {
+                "chla": _finite_or_none(pr[3]),
+                "tss": _finite_or_none(pr[4]),
+                "anomaly_score": _finite_or_none(sc),
+                "is_anomaly": bool(flg),
+            }
+        with loader._lock:
+            loader.onnx_int8_cache[lake_id] = result
+            # Invalidate any non-int8 cached observations for this lake so future calls include int8
+            stale_keys = [k for k in loader._observations_cache if k[0] == lake_id and not k[-1]]
+            for k in stale_keys:
+                loader._observations_cache.pop(k, None)
+        return result
 
 
 def _parse_iso_date(date_str: str) -> dt_date:
@@ -260,6 +272,26 @@ def _evaluate_lake_assessment(
     return meta.lake_name, latest_obs, history, hotspots, proxy_estimates, risk_assessment
 
 
+def _summary_cache_extra_key(
+    risk_assessment: dict[str, Any],
+    proxy_estimates: dict[str, Any],
+    allow_llm: bool,
+) -> tuple[Any, ...]:
+    score = _finite_or_none(risk_assessment.get("risk_score"))
+    anom = _finite_or_none(risk_assessment.get("anomaly_score"))
+    chla = _finite_or_none(proxy_estimates.get("pred_chla_proxy"))
+    tss = _finite_or_none(proxy_estimates.get("pred_tss_proxy"))
+    return (
+        round(score, 2) if score is not None else None,
+        round(anom, 4) if anom is not None else None,
+        risk_assessment.get("hotspot_count"),
+        round(chla, 2) if chla is not None else None,
+        round(tss, 2) if tss is not None else None,
+        len(risk_assessment.get("supporting_evidence") or []),
+        bool(allow_llm),
+    )
+
+
 def _get_or_generate_summary(
     loader: DataLoader,
     *,
@@ -273,8 +305,9 @@ def _get_or_generate_summary(
     regenerate: bool = False,
 ) -> tuple[IncidentSummary, bool]:
     risk_level = str(risk_assessment["risk_level"])
+    extra_key = _summary_cache_extra_key(risk_assessment, proxy_estimates, allow_llm)
     if not regenerate:
-        cached = loader.get_cached_summary(lake_id, observation_date, risk_level)
+        cached = loader.get_cached_summary(lake_id, observation_date, risk_level, extra_key)
         if cached is not None:
             return cached, True
 
@@ -286,7 +319,7 @@ def _get_or_generate_summary(
         proxy_estimates=proxy_estimates,
         allow_llm=allow_llm,
     )
-    loader.set_cached_summary(lake_id, observation_date, risk_level, summary)
+    loader.set_cached_summary(lake_id, observation_date, risk_level, summary, extra_key)
     return summary, False
 
 
@@ -294,6 +327,8 @@ def _get_or_generate_summary(
 def list_water_bodies(request: Request) -> WaterBodiesResponse:
     """Return the four approved water bodies with boundaries and latest risk status."""
     loader = _get_loader(request)
+    if loader._water_bodies_response_cache is not None:
+        return loader._water_bodies_response_cache
     try:
         items: list[WaterBodyItem] = []
         for meta in loader.get_all_water_bodies():
@@ -338,7 +373,10 @@ def list_water_bodies(request: Request) -> WaterBodiesResponse:
                     latest_observation=_build_latest_observation_model(latest_obs),
                 )
             )
-        return WaterBodiesResponse(water_bodies=items, disclaimer=SCIENTIFIC_DISCLAIMER)
+        resp = WaterBodiesResponse(water_bodies=items, disclaimer=SCIENTIFIC_DISCLAIMER)
+        with loader._lock:
+            loader._water_bodies_response_cache = resp
+        return resp
     except Exception as exc:
         raise _handle_data_error(exc) from exc
 
@@ -568,18 +606,21 @@ def generate_report(
                 )
             )
             selected_date = latest_obs["date"]
-            regen_flag = False
+            regen_flag = bool(req.regenerate)
         else:
             meta = loader.validate_water_body_id(lake_id)
             lake_name = meta.lake_name
+            avail_models = _get_available_models(loader, inference, lake_id)
+            req_model = req.model if req.model in avail_models else (avail_models[0] if avail_models else (req.model or "CNN-LSTM (ONNX FP32)"))
             enriched = _build_enriched_observations(
                 loader=loader,
                 inference=inference,
                 lake_id=lake_id,
-                model_choice=req.model or "CNN-LSTM (ONNX FP32)",
+                model_choice=req_model,
                 z_thresh=float(req.anomaly_thresh) if req.anomaly_thresh is not None else 2.0,
                 chla_thresh=float(req.chla_bloom) if req.chla_bloom is not None else 30.0,
                 tss_thresh=float(req.tss_high) if req.tss_high is not None else 50.0,
+                include_all_models="int8" in req_model.lower(),
             )
             if not enriched:
                 raise ObservationDateNotFoundError(f"No observations available for '{lake_id}'.")
@@ -612,7 +653,7 @@ def generate_report(
                 "supporting_hotspots": hotspots,
                 "proxy_estimates": proxy_estimates,
             }
-            regen_flag = True
+            regen_flag = bool(req.regenerate)
 
         summary, _ = _get_or_generate_summary(
             loader,
@@ -664,16 +705,34 @@ def _build_enriched_observations(
     z_thresh: float = 2.0,
     chla_thresh: float = 30.0,
     tss_thresh: float = 50.0,
+    include_all_models: bool = True,
 ) -> list[dict[str, Any]]:
-    anom_rows = loader.get_anomaly_observations(lake_id)
-    pred_rows = loader.get_final_predictions(lake_id)
-    pred_by_date = {r["date"]: r for r in pred_rows}
-    int8_by_date = _get_int8_predictions(loader, inference, lake_id)
-    lake_hotspots = (loader.hotspots or {}).get(lake_id, {})
-
     low_choice = (model_choice or "").lower()
     use_baseline = low_choice.startswith("baseline")
     use_int8 = "int8" in low_choice
+    need_int8 = bool(use_int8 or include_all_models or lake_id in loader.onnx_int8_cache)
+
+    cache_key = (
+        lake_id,
+        model_choice,
+        round(float(z_thresh), 4),
+        round(float(chla_thresh), 4),
+        round(float(tss_thresh), 4),
+        need_int8,
+    )
+    cached = loader._observations_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    anom_rows = loader.get_anomaly_observations(lake_id)
+    pred_rows = loader.get_final_predictions(lake_id)
+    pred_by_date = {r["date"]: r for r in pred_rows}
+    int8_by_date = (
+        _get_int8_predictions(loader, inference, lake_id)
+        if need_int8
+        else {}
+    )
+    lake_hotspots = (loader.hotspots or {}).get(lake_id, {})
 
     enriched: list[dict[str, Any]] = []
     for idx, a in enumerate(anom_rows):
@@ -765,6 +824,10 @@ def _build_enriched_observations(
                 "hotspots": hs_for_date,
             }
         )
+    with loader._lock:
+        if len(loader._observations_cache) >= 64:
+            loader._observations_cache.pop(next(iter(loader._observations_cache)))
+        loader._observations_cache[cache_key] = enriched
     return enriched
 
 
@@ -778,6 +841,7 @@ def get_water_body_observations(
     z_thresh: float = Query(default=2.0, ge=0.0, le=10.0),
     chla_thresh: float = Query(default=30.0, ge=0.0),
     tss_thresh: float = Query(default=50.0, ge=0.0),
+    include_all_models: bool = Query(default=True),
 ) -> ObservationsResponse:
     """Return model-aware enriched observations, hotspots, and deterministic risk scores."""
     loader = _get_loader(request)
@@ -794,6 +858,7 @@ def get_water_body_observations(
             z_thresh=z_thresh,
             chla_thresh=chla_thresh,
             tss_thresh=tss_thresh,
+            include_all_models=include_all_models,
         )
         filtered = _filter_records_by_date(all_rows, start_date, end_date)
         archive_min = all_rows[0]["date"] if all_rows else None
@@ -807,6 +872,7 @@ def get_water_body_observations(
             archive_max_date=archive_max,
             total_archive_count=len(all_rows),
             count=len(filtered),
+            hotspots_available=loader.hotspots is not None,
             records=[EnrichedObservationRecord(**r) for r in filtered],
             disclaimer=SCIENTIFIC_DISCLAIMER,
         )

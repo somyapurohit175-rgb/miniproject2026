@@ -186,6 +186,7 @@ class ReportRequest(BaseModel):
     anomaly_thresh: float | None = Field(default=None, ge=0.0)
     chla_bloom: float | None = Field(default=None, ge=0.0)
     tss_high: float | None = Field(default=None, ge=0.0)
+    regenerate: bool = False
 
 
 class ReportResponse(BaseModel):
@@ -293,6 +294,7 @@ class ObservationsResponse(BaseModel):
     archive_max_date: str | None = None
     total_archive_count: int = Field(ge=0)
     count: int = Field(ge=0)
+    hotspots_available: bool = True
     records: list[EnrichedObservationRecord]
     disclaimer: str
 
