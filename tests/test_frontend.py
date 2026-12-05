@@ -590,3 +590,67 @@ def test_apptest_no_duplicate_calls_and_interactive_filters_and_pinning(
         at.segmented_control(key="main_nav").set_value("eval").run()
         assert not at.exception
         assert not at.error
+
+
+def test_app_compat_wrappers_handle_legacy_api_client_signatures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure app.py never raises TypeError if a stale api_client lacks new kwargs."""
+    import importlib
+    import frontend.app as app_mod
+
+    orig_fetch = app_mod.fetch_observations
+    orig_post = app_mod.post_report
+
+    def legacy_fetch(
+        base_url: str,
+        lake_id: str,
+        *,
+        model: str = "CNN-LSTM (ONNX FP32)",
+        start_date: str | None = None,
+        end_date: str | None = None,
+        z_thresh: float = 2.0,
+        chla_thresh: float = 30.0,
+        tss_thresh: float = 50.0,
+    ) -> dict:
+        return {
+            "archive_min_date": "2024-06-01",
+            "archive_max_date": "2026-11-23",
+            "available_models": [model],
+            "records": [],
+        }
+
+    def legacy_post(
+        base_url: str,
+        lake_id: str,
+        *,
+        date: str | None,
+        include_llm_summary: bool = True,
+        model: str | None = None,
+        anomaly_thresh: float | None = None,
+        chla_bloom: float | None = None,
+        tss_high: float | None = None,
+        latest_row: dict | None = None,
+        site_type: str = "lake",
+    ) -> dict:
+        return {"lake_id": lake_id, "observation_date": date, "risk_level": "LOW"}
+
+    monkeypatch.setattr(app_mod, "fetch_observations", legacy_fetch)
+    monkeypatch.setattr(app_mod, "post_report", legacy_post)
+
+    min_d, max_d, models = app_mod._get_lake_archive_meta("http://testserver", "bellandur")
+    assert min_d == date(2024, 6, 1)
+    assert max_d == date(2026, 11, 23)
+    assert models == ["CNN-LSTM (ONNX FP32)"]
+
+    rep = app_mod._post_report_compat(
+        "http://testserver",
+        "bellandur",
+        date="2026-11-23",
+        regenerate=True,
+    )
+    assert rep["risk_level"] == "LOW"
+
+    monkeypatch.setattr(app_mod, "fetch_observations", orig_fetch)
+    monkeypatch.setattr(app_mod, "post_report", orig_post)
+    importlib.invalidate_caches()

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from html import escape
+import importlib
+import inspect
 import math
 from pathlib import Path
 import sys
@@ -17,6 +19,14 @@ from streamlit_folium import st_folium
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+import frontend.api_client as _api_client
+
+if (
+    "include_all_models" not in inspect.signature(_api_client.fetch_observations).parameters
+    or "regenerate" not in inspect.signature(_api_client.post_report).parameters
+):
+    _api_client = importlib.reload(_api_client)
 
 from frontend.api_client import (
     BackendAPIError,
@@ -192,13 +202,50 @@ def _merge_live_record(
     return merged, live_entry
 
 
+def _fetch_observations_compat(
+    api_url: str,
+    lake_id: str,
+    *,
+    model: str = "CNN-LSTM (ONNX FP32)",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    z_thresh: float = 2.0,
+    chla_thresh: float = 30.0,
+    tss_thresh: float = 50.0,
+    include_all_models: bool = True,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "start_date": start_date,
+        "end_date": end_date,
+        "z_thresh": z_thresh,
+        "chla_thresh": chla_thresh,
+        "tss_thresh": tss_thresh,
+    }
+    if "include_all_models" in inspect.signature(fetch_observations).parameters:
+        kwargs["include_all_models"] = include_all_models
+    return fetch_observations(api_url, lake_id, **kwargs)
+
+
+def _post_report_compat(
+    api_url: str,
+    lake_id: str,
+    *,
+    regenerate: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    if "regenerate" in inspect.signature(post_report).parameters:
+        kwargs["regenerate"] = regenerate
+    return post_report(api_url, lake_id, **kwargs)
+
+
 def _get_lake_archive_meta(
     api_url: str,
     lake_id: str,
     live_entry: dict[str, Any] | None = None,
 ) -> tuple[date, date, list[str]]:
     """Return `(avail_min, avail_max, available_models)` for `lake_id` from backend + live scene."""
-    obs_resp = fetch_observations(
+    obs_resp = _fetch_observations_compat(
         api_url,
         lake_id,
         model="CNN-LSTM (ONNX FP32)",
@@ -241,7 +288,7 @@ def _load_filtered_api_bundle(
     include_all_models: bool = False,
 ) -> dict[str, Any]:
     """Cached backend query keyed on lake, model, and cutoffs (date filtering is local)."""
-    return fetch_observations(
+    return _fetch_observations_compat(
         api_url,
         lake,
         model=model_choice,
@@ -1029,7 +1076,7 @@ def _render_tab_incident_report(
                 )
             else:
                 try:
-                    report = post_report(
+                    report = _post_report_compat(
                         api_url,
                         lake_id,
                         date=obs_date,
